@@ -1,0 +1,4511 @@
+-- Z2n for [CREWS] Fight In A School
+-- Client-side. Reads the game's own config/state and forces the live animation tracks.
+
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local Players = game:GetService("Players")
+
+local RS = game:GetService("ReplicatedStorage")
+local Client = RS:WaitForChild("Client")
+local Shared = RS:WaitForChild("Shared")
+
+local Classes = require(Shared.Config.Classes)
+local CombatConfig = require(Shared.Config.Combat)
+local Remotes = require(Shared.Net.Remotes)
+local Movers = require(Shared.Util.Movers)
+local AttackState = require(Client.Combat.AttackState)
+local Attacks = require(Client.Combat.Attacks)
+local HitWindow = require(Client.Combat.HitWindow)
+local Hitboxes = require(Client.Combat.Hitboxes)
+local Weave = require(Client.Combat.Weave)
+local CharacterController = require(Client.Controllers.CharacterController)
+local DataController = require(Client.Controllers.DataController)
+local CombatService = Remotes.Client("CombatService")
+local InventoryService = Remotes.Client("InventoryService")
+
+getgenv()._Z2nVersion = "v3.2"
+
+local MIN_SPEED = 0.25
+local MAX_SPEED = 8.0
+local STEP = 0.1
+local DEFAULT_STOMP = 1.0
+
+local ORIGINAL_WEAVE_COOLDOWNS = {
+    WeaveMarker = 0.3,
+    WeaveRearm = 0.06,
+    WeaveStun = 0.35,
+}
+local ORIGINAL_STOMP_COOLDOWN = 1
+
+local AURA_MIN_SPEED = 1
+local AURA_MAX_SPEED = 13
+local AURA_SPEED_STEP = 1
+local DEFAULT_AURA_SPEED = 13
+local AURA_MAX_PUNCHES_PER_SECOND = 5
+
+local HITBOX_MIN_SIZE = 1
+local HITBOX_MAX_SIZE = 10
+local HITBOX_DEFAULT_SIZE = 10
+local HITBOX_MIN_REACH = 3
+local HITBOX_MAX_REACH = 7
+local HITBOX_MIN_TRANSPARENCY = 0
+local HITBOX_MAX_TRANSPARENCY = 100
+local HITBOX_TRANSPARENCY_STEP = 5
+local HITBOX_DEFAULT_TRANSPARENCY = 50
+
+local AURA_MIN_RANGE = 3
+local AURA_MAX_RANGE = 7
+local AURA_RANGE_STEP = 0.5
+local DEFAULT_AURA_RANGE = 7
+
+local AURA_SWING_DELAY = 0.08
+
+local MULTI_MIN_COUNT = 1
+local MULTI_MAX_COUNT = 5
+local MULTI_DEFAULT_COUNT = 2
+
+AUTO_WEAVE_RANGE = 12
+AUTO_WEAVE_MIN_SPEED = 1
+AUTO_WEAVE_MAX_SPEED = 10
+AUTO_WEAVE_DEFAULT_SPEED = 10
+AUTO_WEAVE_SPEED_STEP = 1
+-- One full visible flash per AUTO WEAVE SPEED step. At 1/s it blinks slowly;
+-- at 10/s it flashes fast. This replaces the old fixed 20Hz strobe that looked
+-- solid because it was faster than the display could show.
+AUTO_WEAVE_FLICKER_HZ = 1
+AUTO_WEAVE_FLASH_DUTY = 0.45
+AUTO_WEAVE_REARM_COOLDOWN = 0.2
+AUTO_WEAVE_CRITICAL_WINDOW = 0.35
+AUTO_WEAVE_MIN_CLOSING_SPEED = 14
+AUTO_WEAVE_GAME_COOLDOWN = 1
+AUTO_WEAVE_VISUAL_NAME = "Z2nAutoWeaveVisual"
+
+-- Pristine class speeds, captured from the game's config before our edits.
+local ORIGINAL_SPEEDS = {
+    ["Aggressive"] = 1.17,
+    ["Ali"] = 1.5,
+    ["Amateur"] = 1.05,
+    ["Baddie"] = 1.12,
+    ["Blade"] = 1.5,
+    ["Blades Of Chaos"] = 1.4,
+    ["Bo Staff"] = 1.5,
+    ["Bones"] = 1.3,
+    ["Boxer"] = 1.2,
+    ["CRASH OUT"] = 1.3,
+    ["Cane"] = 1.3,
+    ["Compound V"] = 1.8,
+    ["Crowbars"] = 1.1,
+    ["Dr Oc"] = 1.25,
+    ["Dukes"] = 1.8,
+    ["Enforcer"] = 1.4,
+    ["Flick Boxer"] = 1.4,
+    ["Foreman"] = 1.2,
+    ["Hawk"] = 1.6,
+    ["Heavy Hitter"] = 1.12,
+    ["Hitman"] = 1.7,
+    ["Janitor"] = 1.4,
+    ["Jaw Breaker"] = 1.45,
+    ["Jeet Kune Do"] = 1.15,
+    ["Karambit"] = 1.3,
+    ["Karate"] = 1.16,
+    ["Khabib"] = 1.3,
+    ["Kicker"] = 1.2,
+    ["Luffy"] = 1.4,
+    ["McGregor"] = 1.4,
+    ["Muay Thai"] = 1.5,
+    ["Ninja"] = 1.2,
+    ["OMNI"] = 1.3,
+    ["Peak A Boo"] = 1.32,
+    ["Philly"] = 1.7,
+    ["Popeye"] = 0.95,
+    ["Neuro Blade"] = 1.46,
+    ["Red Saber"] = 1.42,
+    ["Rioter"] = 1.4,
+    ["SAVAGE"] = 1.15,
+    ["Slap Boxer"] = 1.2,
+    ["Squabble"] = 1.4,
+    ["Striker"] = 1.2,
+    ["Stud"] = 1.4,
+    ["Tanto"] = 1.4,
+    ["Woozy Brawler"] = 1.4,
+    ["YN"] = 1.6,
+    ["SCORPION"] = 1.33,
+    ["Prowluh"] = 1.42,
+}
+
+local ORIGINAL_CLASS_SPEEDS = {}
+for name, cfg in pairs(Classes) do
+    if type(cfg) == "table" and type(cfg.Speed) == "number" then
+        ORIGINAL_CLASS_SPEEDS[name] = ORIGINAL_SPEEDS[name] or cfg.Speed
+    end
+end
+
+-- Every combat style in the live game config. This includes Philly, Boxer,
+-- Flick Boxer, Slap Boxer, weapons, and any styles added in future updates.
+local STYLE_NAMES = {}
+for name, cfg in pairs(Classes) do
+    if type(cfg) == "table" and type(cfg.Damage) == "number" then
+        STYLE_NAMES[#STYLE_NAMES + 1] = name
+    end
+end
+table.sort(STYLE_NAMES)
+
+-- Attack windups are identified by the game's own animation assets, so a new
+-- style or weapon is picked up without hardcoding asset IDs.
+local attackAnimationIds = {}
+pcall(function()
+    local assets = RS:FindFirstChild("Assets")
+    local animations = assets and assets:FindFirstChild("Animations")
+    if not animations then return end
+    for _, object in ipairs(animations:GetDescendants()) do
+        if object:IsA("Animation") then
+            local path = object:GetFullName()
+            local id = object.AnimationId and tostring(object.AnimationId):match("%d+")
+            if id and (path:find("M1s") or path:find("Heavy") or path:find("Stomp") or path:find("Slam")) then
+                attackAnimationIds[id] = true
+            end
+        end
+    end
+end)
+
+local function round(v)
+    -- Keep the exact bottom stop; otherwise 0.25 rounds up to 0.30.
+    if v <= MIN_SPEED then return MIN_SPEED end
+    return math.clamp(math.floor(v / STEP + 0.5) * STEP, MIN_SPEED, MAX_SPEED)
+end
+
+-- KILL SPEED is now literal punches per second (1-13).
+-- The server may still reject swings above its own cap; the UI shows both.
+local function auraPunchesPerSecond(value)
+    return math.clamp(math.floor(value + 0.5), AURA_MIN_SPEED, AURA_MAX_SPEED)
+end
+
+local function currentStyle()
+    local ok, style = pcall(function()
+        return CharacterController:Get("Style") or DataController:Get("Class") or "Amateur"
+    end)
+    return ok and style or "Amateur"
+end
+
+local function defaultPunch()
+    -- Never read the live config here: it has already been patched by this script.
+    return ORIGINAL_SPEEDS[currentStyle()] or 1
+end
+
+-- Kill every previous copy of this panel/loop before making a new one.
+if getgenv()._NoWeaveHookActive then
+    pcall(function()
+        if getgenv()._OriginalWeavePlay then Weave.Play = getgenv()._OriginalWeavePlay end
+        if getgenv()._OriginalWeaveSet then Weave.Set = getgenv()._OriginalWeaveSet end
+        if getgenv()._OriginalStomp then Attacks.Stomp = getgenv()._OriginalStomp end
+        if getgenv()._OriginalM1 then Attacks.M1 = getgenv()._OriginalM1 end
+        if getgenv()._OriginalHitWindowStart then HitWindow.Start = getgenv()._OriginalHitWindowStart end
+        if getgenv()._OriginalHitWindowStop then HitWindow.Stop = getgenv()._OriginalHitWindowStop end
+        if getgenv()._OriginalHitWindowWire then HitWindow.Wire = getgenv()._OriginalHitWindowWire end
+        if getgenv()._OriginalCombatSwingFire then CombatService.Swing.Fire = getgenv()._OriginalCombatSwingFire end
+        for name, fn in pairs(getgenv()._Z2nOriginalExtraAttacks or {}) do
+            Attacks[name] = fn
+        end
+        if getgenv()._OriginalHitboxesStart then Hitboxes.Start = getgenv()._OriginalHitboxesStart end
+        if getgenv()._OriginalFistsUp then CharacterController.FistsUp = getgenv()._OriginalFistsUp end
+        if getgenv()._Z2nOriginalStateFire and CharacterController.StateChanged then
+            CharacterController.StateChanged.Fire = getgenv()._Z2nOriginalStateFire
+        end
+    end)
+end
+getgenv()._NoWeaveHookActive = false
+getgenv()._AuraFistsOverride = false
+
+-- An old copy's local style override must not survive a fresh execution.
+if getgenv().Z2nStyleOverrideActive then
+    pcall(function()
+        local character = CharacterController.Character or Players.LocalPlayer.Character
+        local actual = DataController:Get("Class") or "Amateur"
+        if character then character:SetAttribute("Style", actual) end
+        InventoryService.Equip:Fire("Style", actual)
+    end)
+end
+getgenv().Z2nStyleOverrideActive = false
+getgenv().Z2nStyle = nil
+
+-- Any wrapper from an older run is inert. This stops stacked hooks from firing
+-- the same multi-hit several times if the script is executed again.
+local hookGeneration = (getgenv()._Z2nHookGeneration or 0) + 1
+getgenv()._Z2nHookGeneration = hookGeneration
+
+if getgenv()._AuraFightTool then
+    pcall(function() getgenv()._AuraFightTool:Destroy() end)
+    getgenv()._AuraFightTool = nil
+end
+
+local old = getgenv()._SpeedPanel
+if old then
+    pcall(function() old.Connection:Disconnect() end)
+    pcall(function() old.Gui:Destroy() end)
+end
+for _, conn in ipairs(getgenv()._SpeedConnections or {}) do
+    pcall(function() conn:Disconnect() end)
+end
+getgenv()._SpeedConnections = {}
+
+for _, conn in ipairs(getgenv()._Z2nAutoWeaveConnections or {}) do
+    pcall(function() conn:Disconnect() end)
+end
+getgenv()._Z2nAutoWeaveConnections = {}
+
+-- Stop a standalone FIS NoDelay copy before Z2n captures the game functions;
+-- otherwise its wrappers would become Z2n's "originals" and stack.
+if getgenv()._FISNoDelayStop then
+    pcall(function() getgenv()._FISNoDelayStop() end)
+end
+
+-- Restore HRP props and every snapshot-based extra from a previous copy before
+-- replacing it. This keeps a fresh execution clean.
+if getgenv()._Z2nRestoreHitboxes then
+    pcall(function() getgenv()._Z2nRestoreHitboxes() end)
+end
+if getgenv()._Z2nRestoreExtras then
+    pcall(function() getgenv()._Z2nRestoreExtras() end)
+end
+
+-- Drop globals and helpers from older builds. Removed controls must not be
+-- reachable through a stale getgenv() value after a fresh execution.
+for _, key in ipairs({
+    "MultiStomp", "StompMultiCount", "SetMultiStomp", "GetMultiStomp",
+    "SetStompMultiCount", "GetStompMultiCount", "WeaveSpeed",
+    "HitboxExpander", "NormalBox", "SmartboxV2", "CritBooster",
+    "HitThroughWeaves", "StompAutoConnect", "HitKnocked", "SilentStomp",
+    "AlwaysHoldFist", "NoWeaveDebounce",
+    "UnlockAllStyles", "UnlockAllHeavies", "FpsBooster", "NoShadows",
+    "ProServers", "VcServers", "AutoStop", "AutoStopHealth",
+    "RespectFarm", "FirstRingOnly",
+    "_Z2nExtraTab", "_Z2nExtraTabButton", "_Z2nStompCountRow",
+    "_Z2nMultiStompButton", "_Z2nSetMultiStomp", "_Z2nSetStompMultiCount",
+    "_Z2nFireManualMultiStomp", "_Z2nStompLastFiredToken", "_Z2nStompLimb",
+    "_Z2nLastStompLimb", "_Z2nFireStompAutoConnect", "_Z2nFireSilentStomp",
+    "_Z2nFireRespectFarm", "_Z2nCheckAutoStop", "_Z2nSetAutoStopHealth",
+    "_Z2nAutoStopHealthRow",
+    "FISNoAttackDelay", "SetFISNoAttackDelay", "StopFISNoAttackDelay",
+    "_Z2nNoAttackCooldowns", "_Z2nAttackCooldownKeys", "_Z2nNoAttackTables",
+    "_Z2nBuildNoAttackTables", "_Z2nZeroNoAttackCooldowns",
+    "_Z2nRestoreNoAttackCooldowns", "_Z2nOriginalExtraAttacks",
+    "_Z2nPanic", "PanicZ2n",
+    "_Z2nTextCache", "_Z2nSetTextCached", "_Z2nNextSmartboxAt",
+    "_Z2nExportConfig", "_Z2nImportConfig", "_Z2nConfigOrder", "_Z2nConfigSetters",
+    "_Z2nSaveConfig", "_Z2nLoadSavedConfig", "_Z2nClearSavedConfig",
+    "_Z2nDefaultKeybinds", "_Z2nKeybindString", "_Z2nKeybinds",
+    "_Z2nKeybindActions", "_Z2nApplyKeybindString", "_Z2nKeybindConnection",
+    "_Z2nToggleSectionCollapse", "_Z2nVersionLabel",
+    "_Z2nConfigBox", "_Z2nKeybindBox", "_Z2nConfigStatus", "_Z2nKeybindStatus",
+    "_Z2nBool",
+    "Z2nPremium", "_Z2nSetPremiumUI", "_Z2nApplyPremiumDecor",
+    "_Z2nPremiumBadge", "_Z2nPremiumDecor", "_Z2nPrePremiumColor",
+    "_Z2nPremiumGradient", "_Z2nPremiumButton",
+    "_Z2nChangelogFrame", "_Z2nChangelogStroke", "_Z2nChangelogText",
+}) do
+    getgenv()[key] = nil
+end
+
+for _, player in ipairs(Players:GetPlayers()) do
+    local character = player.Character
+    if character then
+        for _, obj in ipairs(character:GetChildren()) do
+            -- Only clean up objects left by an older version of this script.
+            -- New hitboxes live in a local workspace folder, never in a character.
+            if (obj.Name == "SpeedPanelESP" and obj:IsA("Highlight"))
+                or (obj.Name == AUTO_WEAVE_VISUAL_NAME and obj:IsA("Highlight"))
+                or obj.Name == "SpeedPanelHitbox"
+                or obj.Name == "SpeedPanelHitboxSurface"
+                or obj.Name == "SpeedPanelHitboxAnchor" then
+                obj:Destroy()
+            end
+        end
+    end
+end
+
+local staleHitboxFolder = workspace:FindFirstChild("Z2nHitboxes")
+if staleHitboxFolder then
+    staleHitboxFolder:Destroy()
+end
+for _, name in ipairs({ "Z2nExtraBoxes", "Z2nSmartBoxes" }) do
+    local staleBoxFolder = workspace:FindFirstChild(name)
+    if staleBoxFolder then staleBoxFolder:Destroy() end
+end
+
+for _, root in ipairs({ Players.LocalPlayer.PlayerGui, game.CoreGui }) do
+    for _, obj in ipairs(root:GetChildren()) do
+        if obj.Name == "PunchSpeedUI" or obj.Name == "SpeedPanelUI" then
+            obj:Destroy()
+        end
+    end
+end
+
+for _, conn in ipairs(getconnections(RunService.RenderStepped)) do
+    local fn = conn.Function
+    if fn then
+        local ok, upvalues = pcall(getupvalues, fn)
+        if ok and type(upvalues) == "table" then
+            local hasClasses, hasAttack = false, false
+            for _, value in pairs(upvalues) do
+                if value == Classes then hasClasses = true end
+                if value == AttackState then hasAttack = true end
+            end
+            if hasClasses and hasAttack then
+                pcall(function() conn:Disconnect() end)
+            end
+        end
+    end
+end
+
+-- A fresh load always starts clean. No toggle carries over as "on" and every
+-- menu-only slider starts at its minimum. Punch and Stomp stay at the game's
+-- normal speeds; RESET restores those same values.
+local punchSpeed = round(defaultPunch())
+local stompSpeed = round(DEFAULT_STOMP)
+local noWeaveDelay = false
+local noStompDelay = false
+local antiWeaveStun = false
+local autoWeave = false
+local unbreakableWeave = false
+local killAura = false
+local multiPunch = false
+getgenv().NoWeaveDelay = false
+getgenv().NoStompDelay = false
+getgenv().AntiWeaveStun = false
+getgenv().AutoWeave = false
+getgenv().UnbreakableWeave = false
+getgenv().KillAura = false
+getgenv().MultiPunch = false
+local multiCount = MULTI_MIN_COUNT
+local visualESP = false
+local hitboxEnabled = false
+getgenv().VisualESP = false
+getgenv().HitboxEnabled = false
+local hitboxSize = HITBOX_MIN_SIZE
+local hitboxTransparency = HITBOX_MIN_TRANSPARENCY
+local auraSpeed = AURA_MIN_SPEED
+local auraRange = AURA_MIN_RANGE
+local autoWeaveSpeed = AUTO_WEAVE_MIN_SPEED
+local autoWeaveCooldown = 1 / autoWeaveSpeed
+
+-- Panel flags retained after the cleanup. All start OFF on every fresh load;
+-- the removed EXTRA tab no longer installs any state.
+getgenv().Smartbox = false
+getgenv().AutoConnect = false
+getgenv().NoAttackDelay = false
+getgenv().HeavySpeed = MIN_SPEED
+getgenv().SlamSpeed = MIN_SPEED
+getgenv().WeaveGlide = false
+getgenv().GlideDistance = 0.6
+getgenv().LoopSpeed = 0
+getgenv().Headless = false
+getgenv().RemoveHeadAccessories = false
+getgenv().Z2nPremium = false
+
+local punchRow, stompRow
+local autoWeaveSpeedRow
+local auraSpeedRow, auraRangeRow
+local combatMultiCountRow
+local hitboxSizeRow, hitboxTransparencyRow
+local toggleButton
+local stompToggleButton
+local antiWeaveToggleButton
+local autoWeaveToggleButton
+local auraToggleButton
+local combatMultiPunchButton
+local visualEspButton
+local hitboxToggleButton
+local unloadMenu
+local refreshButtonStates
+local gui, shadow, panel
+local hitboxAnchors = {}
+local hitboxFolder
+
+local function getHitboxFolder()
+    if not hitboxFolder or hitboxFolder.Parent ~= workspace then
+        hitboxFolder = workspace:FindFirstChild("Z2nHitboxes")
+        if not hitboxFolder then
+            hitboxFolder = Instance.new("Folder")
+            hitboxFolder.Name = "Z2nHitboxes"
+            hitboxFolder.Parent = workspace
+        end
+    end
+    return hitboxFolder
+end
+
+local auraClock = 0
+local auraLastSwing = 0
+local auraLastFinisher = 0
+
+local multiClickToken = 0
+local multiLastFiredToken = 0
+getgenv()._Z2nStompToken = 0
+getgenv()._Z2nManualWindowExpires = 0
+local antiWeaveRetries = {}
+local nextAntiWeaveSwing = 0
+local autoWeaveWatch = {}
+local autoWeaveSignaled = false
+local nextAutoWeaveAt = 0
+getgenv()._Z2nNextWeaveRearmAt = 0
+getgenv()._Z2nAutoWeaveVisualPlay = false
+local autoWeaveThreatUntil = 0
+local autoWeaveThreatRoot
+
+getgenv()._Z2nAutoWeaveStats = { Windups = 0, Spikes = 0, Signals = 0 }
+getgenv()._Z2nNextSmartboxAt = 0
+getgenv()._Z2nAutoWeaveThreatAt = 0
+local activeManualAttack = nil
+local activeManualToken = nil
+local originalReequipFists = getgenv()._Z2nOriginalReequipFists
+if getgenv()._Z2nReequipSnapshot ~= true then
+    originalReequipFists = AttackState.Active.ReequipFists
+    getgenv()._Z2nOriginalReequipFists = originalReequipFists
+    getgenv()._Z2nReequipSnapshot = true
+end
+local menuColor = "Lime"
+getgenv()._Z2nUnloaded = false
+
+-- Style changer state. nil means the game's saved class is authoritative.
+local wantedStyle = nil
+local styleStatusLabel
+
+local function restoreWeaveCooldowns()
+    for key, value in pairs(ORIGINAL_WEAVE_COOLDOWNS) do
+        CombatConfig.Cooldowns[key] = value
+    end
+end
+
+-- Auto Weave / Unbreakable Weave own the game's weave cooldown while ON.
+-- NO WEAVE DELAY is still independent and wins when enabled.
+getgenv()._Z2nApplyAutoWeaveCooldowns = function()
+    if noWeaveDelay then return end
+    if autoWeave or unbreakableWeave then
+        for key in pairs(ORIGINAL_WEAVE_COOLDOWNS) do
+            CombatConfig.Cooldowns[key] = AUTO_WEAVE_GAME_COOLDOWN
+        end
+    else
+        restoreWeaveCooldowns()
+    end
+end
+
+local function clearAttackState()
+    local active = AttackState.Active
+    local busy = active.CurrentM1
+        or active.CurrentAction
+        or not active.CanAttack
+        or active.Stomping
+        or active.Weaving
+
+    if busy then
+        pcall(function() AttackState.Cancel() end)
+        pcall(function() HitWindow.Stop() end)
+        pcall(function() Movers.Remove(CharacterController.Root, "SwingMove") end)
+        pcall(function() Movers.Remove(CharacterController.Root, "WeaveMove") end)
+    end
+
+    active.CanAttack = true
+    active.Stomping = false
+    active.Weaving = false
+    active.CurrentM1 = nil
+    active.CurrentAction = nil
+    active.CurrentKind = nil
+end
+
+local function setNoWeaveDelay(value)
+    noWeaveDelay = value == true
+    getgenv().NoWeaveDelay = noWeaveDelay
+
+    if noWeaveDelay then
+        for key in pairs(ORIGINAL_WEAVE_COOLDOWNS) do
+            CombatConfig.Cooldowns[key] = 0
+        end
+        pcall(function()
+            local character = CharacterController.Character
+            if character and character:GetAttribute("WeaveStun") then
+                character:SetAttribute("WeaveStun", false)
+            end
+            AttackState.Active.WeaveMoveDebounce = false
+        end)
+    else
+        getgenv()._Z2nApplyAutoWeaveCooldowns()
+    end
+
+    if toggleButton then
+        toggleButton.Text = "NO WEAVE DELAY: " .. (noWeaveDelay and "ON" or "OFF")
+    end
+    if refreshButtonStates then refreshButtonStates() end
+end
+
+local function restoreStompCooldown()
+    if noStompDelay or getgenv().NoAttackDelay == true then
+        Attacks.Cooldowns.Stomp = 0
+        CombatConfig.Cooldowns.Stomp = 0
+        return
+    end
+
+    -- STOMP SPEED has to shorten the real recovery window too. Without this
+    -- the animation moves faster but the game still gates the next stomp at 1s.
+    local speed = getgenv().StompSpeed or DEFAULT_STOMP
+    if speed <= 0 then speed = DEFAULT_STOMP end
+    local cooldown = ORIGINAL_STOMP_COOLDOWN / speed
+    Attacks.Cooldowns.Stomp = cooldown
+    CombatConfig.Cooldowns.Stomp = cooldown
+end
+
+getgenv()._Z2nRestoreStompCooldown = restoreStompCooldown
+getgenv()._Z2nApplyStompSpeedNow = function()
+    local speed = getgenv().StompSpeed or DEFAULT_STOMP
+    local active = AttackState.Active
+    if active.CurrentKind ~= "Stomp" then return end
+    local track = active.CurrentAction
+    if track and track.IsPlaying and track.Speed ~= speed then
+        pcall(function() track:AdjustSpeed(speed) end)
+    end
+
+    -- The game also waits 0.45s after the animation before it hands control
+    -- back. Shorten that window too, once per stomp token.
+    if speed > 1 and not noStompDelay then
+        local token = getgenv()._Z2nStompToken
+        if getgenv()._Z2nStompRecoveryToken ~= token then
+            getgenv()._Z2nStompRecoveryToken = token
+            local cancels = active.Cancels
+            local length = track and track.Length or 0.5
+            task.delay((length + 0.45) / speed, function()
+                if getgenv()._Z2nHookGeneration == hookGeneration
+                    and AttackState.Active.Cancels == cancels then
+                    AttackState.Active.CanAttack = true
+                end
+            end)
+        end
+    end
+end
+
+-- Extra shared helpers. These live on getgenv so no new main-scope locals are
+-- added to the already-large script.
+getgenv()._Z2nExtraButtons = {}
+getgenv()._Z2nExtraLabels = {}
+
+-- NO ATTACK DELAY snapshots every attack cooldown once, then holds the whole
+-- set at zero while enabled. CombatConfig movement/weave keys are left alone.
+getgenv()._Z2nAttackCooldownKeys = {
+    attack = true, m1 = true, punch = true, heavy = true,
+    shove = true, slam = true, stomp = true, finisher = true,
+    takedown = true,
+}
+getgenv()._Z2nNoAttackTables = nil
+
+getgenv()._Z2nBuildNoAttackTables = function()
+    if getgenv()._Z2nNoAttackTables then return getgenv()._Z2nNoAttackTables end
+    local tables = {}
+    local function add(tbl, allKeys)
+        if type(tbl) ~= "table" then return end
+        local original = {}
+        for key, value in pairs(tbl) do
+            if type(value) == "number"
+                and (allKeys or getgenv()._Z2nAttackCooldownKeys[tostring(key):lower()]) then
+                original[key] = value
+            end
+        end
+        tables[#tables + 1] = { tbl = tbl, original = original, allKeys = allKeys }
+    end
+    add(Attacks and Attacks.Cooldowns, true)
+    add(CombatConfig and CombatConfig.Cooldowns, false)
+    getgenv()._Z2nNoAttackTables = tables
+    return tables
+end
+
+getgenv()._Z2nZeroNoAttackCooldowns = function()
+    for _, entry in ipairs(getgenv()._Z2nBuildNoAttackTables()) do
+        for key in pairs(entry.original) do
+            entry.tbl[key] = 0
+        end
+        for key, value in pairs(entry.tbl) do
+            if type(value) == "number"
+                and (entry.allKeys or getgenv()._Z2nAttackCooldownKeys[tostring(key):lower()]) then
+                entry.tbl[key] = 0
+            end
+        end
+    end
+end
+
+getgenv()._Z2nRestoreNoAttackCooldowns = function()
+    for _, entry in ipairs(getgenv()._Z2nBuildNoAttackTables()) do
+        for key, value in pairs(entry.original) do
+            entry.tbl[key] = value
+        end
+    end
+end
+
+getgenv()._Z2nApplyExtra = function(key, value)
+    if key == "NoAttackDelay" then
+        if value then
+            getgenv()._Z2nZeroNoAttackCooldowns()
+        else
+            getgenv()._Z2nRestoreNoAttackCooldowns()
+        end
+
+    elseif key == "LoopSpeed" and not value then
+        pcall(function()
+            local humanoid = CharacterController.Humanoid
+            if humanoid then
+                humanoid.WalkSpeed = CharacterController:Get("WalkSpeed") or 10
+            end
+        end)
+
+    elseif key == "Headless" then
+        pcall(function() getgenv()._Z2nApplyHeadless(value) end)
+    elseif key == "RemoveHeadAccessories" then
+        pcall(function() getgenv()._Z2nApplyHeadAccessories(value) end)
+
+    elseif key == "WeaveGlide" then
+        -- WEAVE GLIDE only changes weaves that start after it is enabled. It
+        -- never removes a mover or touches state mid-weave, so a normal weave
+        -- keeps finishing normally if the toggle is switched off.
+    end
+end
+
+getgenv()._Z2nSetExtra = function(key, value, label, button)
+    value = value == true
+    getgenv()[key] = value
+    if label then getgenv()._Z2nExtraLabels[key] = label end
+    if button then getgenv()._Z2nExtraButtons[key] = button end
+    pcall(function() getgenv()._Z2nApplyExtra(key, value) end)
+    getgenv()._Z2nRefreshExtraButtons()
+    if refreshButtonStates then refreshButtonStates() end
+    return value
+end
+
+getgenv()._Z2nToggleExtra = function(key, label, button)
+    return getgenv()._Z2nSetExtra(key, getgenv()[key] ~= true, label, button)
+end
+
+-- Compatibility with the standalone FIS NoDelay script. These drive the same
+-- Z2n toggle/button, so there is only one set of hooks in the client.
+getgenv().SetFISNoAttackDelay = function(value)
+    value = value == true
+    pcall(function()
+        getgenv()._Z2nSetExtra("NoAttackDelay", value, "NO ATTACK DELAY",
+            getgenv()._Z2nExtraButtons.NoAttackDelay)
+    end)
+    getgenv().FISNoAttackDelay = value
+    return value
+end
+getgenv().StopFISNoAttackDelay = function()
+    getgenv().SetFISNoAttackDelay(false)
+end
+getgenv()._FISNoDelayStop = getgenv().StopFISNoAttackDelay
+getgenv().FISNoAttackDelay = false
+
+getgenv()._Z2nRefreshExtraButtons = function()
+    for key, button in pairs(getgenv()._Z2nExtraButtons or {}) do
+        local label = getgenv()._Z2nExtraLabels[key]
+        if button and button.Parent and label then
+            button.Text = label .. ": " .. (getgenv()[key] == true and "ON" or "OFF")
+        end
+    end
+end
+
+getgenv()._Z2nRestoreExtras = function()
+    pcall(function() getgenv()._Z2nClearExtraBoxes() end)
+    pcall(function() getgenv()._Z2nApplyHeadless(false) end)
+    pcall(function() getgenv()._Z2nApplyHeadAccessories(false) end)
+    pcall(function() getgenv()._Z2nApplyExtra("NoAttackDelay", false) end)
+    pcall(function() getgenv()._Z2nApplyExtra("LoopSpeed", false) end)
+    pcall(function() getgenv()._Z2nApplyExtra("WeaveGlide", false) end)
+
+    local root = CharacterController.Root
+    if root then
+        pcall(function() Movers.Remove(root, "WeaveMove") end)
+    end
+    local humanoid = CharacterController.Humanoid
+    if humanoid then
+        pcall(function() humanoid.WalkSpeed = CharacterController:Get("WalkSpeed") or 10 end)
+    end
+
+    getgenv()._Z2nNoAttackTables = nil
+    getgenv()._Z2nExtraButtons = {}
+    getgenv()._Z2nExtraLabels = {}
+end
+
+getgenv()._Z2nNearestTarget = function(maxDist, knockedOnly)
+    local root = CharacterController.Root
+    if not root then return nil end
+
+    local function knocked(model)
+        if model:GetAttribute("Knocked") == true then return true end
+        local value = model:FindFirstChild("Knocked")
+        return value and value:IsA("BoolValue") and value.Value == true or false
+    end
+
+    local best
+    local function consider(model)
+        if not model or model == CharacterController.Character then return end
+        local player = Players:GetPlayerFromCharacter(model)
+        if player == Players.LocalPlayer then return end
+
+        local hrp = model:FindFirstChild("HumanoidRootPart")
+        local humanoid = model:FindFirstChildOfClass("Humanoid")
+        if not hrp or not humanoid or humanoid.Health <= 0 then return end
+
+        local isKnocked = knocked(model)
+        if not isKnocked then
+            local live = workspace:FindFirstChild("Live")
+            local entry = live and (player and live:FindFirstChild(player.Name) or live:FindFirstChild(model.Name))
+            if entry then isKnocked = knocked(entry) end
+        end
+        if knockedOnly and not isKnocked then return end
+
+        local distance = (hrp.Position - root.Position).Magnitude
+        if distance <= maxDist and (not best or distance < best.Distance) then
+            best = {
+                Character = model,
+                Humanoid = humanoid,
+                Root = hrp,
+                Distance = distance,
+                Knocked = isKnocked,
+            }
+        end
+    end
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        consider(player.Character)
+    end
+    for _, folderName in ipairs({ "Live", "_BOSSES" }) do
+        local folder = workspace:FindFirstChild(folderName)
+        if folder then
+            for _, model in ipairs(folder:GetChildren()) do
+                consider(model)
+            end
+        end
+    end
+    return best
+end
+
+getgenv()._Z2nStopAutomation = function()
+    for _, key in ipairs({
+        "KillAura", "MultiPunch", "AutoConnect",
+        "AutoWeave", "UnbreakableWeave",
+    }) do
+        getgenv()[key] = false
+    end
+    pcall(function() getgenv().SetKillAura(false) end)
+    pcall(function() getgenv().SetMultiPunch(false) end)
+    pcall(function() getgenv().SetAutoWeave(false) end)
+    pcall(function() getgenv().SetUnbreakableWeave(false) end)
+    pcall(function() getgenv()._Z2nSetExtra("AutoConnect", false) end)
+    getgenv()._Z2nRefreshExtraButtons()
+    if refreshButtonStates then refreshButtonStates() end
+end
+
+getgenv()._Z2nApplyHeadless = function(on)
+    local character = CharacterController.Character
+    local head = character and character:FindFirstChild("Head")
+    if not head then return end
+    local snap = getgenv()._Z2nHeadlessSnapshot
+
+    if not on then
+        if snap and snap.Head and snap.Head.Parent then
+            pcall(function() snap.Head.Transparency = snap.Transparency end)
+            for object, transparency in pairs(snap.Faces or {}) do
+                if object and object.Parent then pcall(function() object.Transparency = transparency end) end
+            end
+        end
+        getgenv()._Z2nHeadlessSnapshot = nil
+        return
+    end
+
+    if not snap or snap.Head ~= head then
+        snap = { Head = head, Transparency = head.Transparency, Faces = {} }
+        for _, object in ipairs(head:GetDescendants()) do
+            if object:IsA("Decal") and object.Name == "face" then
+                snap.Faces[object] = object.Transparency
+            end
+        end
+        getgenv()._Z2nHeadlessSnapshot = snap
+    end
+    pcall(function() head.Transparency = 1 end)
+    for object in pairs(snap.Faces) do
+        if object and object.Parent then pcall(function() object.Transparency = 1 end) end
+    end
+end
+
+getgenv()._Z2nApplyHeadAccessories = function(on)
+    local character = CharacterController.Character
+    if not character then return end
+    local snap = getgenv()._Z2nAccessorySnapshot
+
+    if not on then
+        for handle, transparency in pairs(snap or {}) do
+            if handle and handle.Parent then pcall(function() handle.Transparency = transparency end) end
+        end
+        getgenv()._Z2nAccessorySnapshot = nil
+        return
+    end
+
+    if not snap or snap.Character ~= character then
+        snap = { Character = character }
+        for _, object in ipairs(character:GetDescendants()) do
+            if object:IsA("Accessory") then
+                local handle = object:FindFirstChild("Handle")
+                if handle and handle:IsA("BasePart") then snap[handle] = handle.Transparency end
+            end
+        end
+        getgenv()._Z2nAccessorySnapshot = snap
+    end
+    for handle in pairs(snap) do
+        if handle ~= "Character" and handle and handle.Parent then
+            pcall(function() handle.Transparency = 1 end)
+        end
+    end
+end
+
+getgenv()._Z2nApplyFpsBooster = function(on)
+    if not on then
+        for object, enabled in pairs(getgenv()._Z2nFpsSnapshot or {}) do
+            if object and object.Parent then pcall(function() object.Enabled = enabled end) end
+        end
+        getgenv()._Z2nFpsSnapshot = nil
+        return
+    end
+    if not getgenv()._Z2nFpsSnapshot then
+        local snap = {}
+        for _, object in ipairs(game:GetDescendants()) do
+            if object:IsA("ParticleEmitter") or object:IsA("Trail") or object:IsA("Beam") then
+                snap[object] = object.Enabled
+                pcall(function() object.Enabled = false end)
+            end
+        end
+        getgenv()._Z2nFpsSnapshot = snap
+    end
+end
+
+getgenv()._Z2nApplyNoShadows = function(on)
+    local lighting = game:GetService("Lighting")
+    if not on then
+        local snap = getgenv()._Z2nShadowSnapshot
+        if snap then
+            pcall(function() lighting.GlobalShadows = snap.GlobalShadows end)
+            for part, cast in pairs(snap.Parts or {}) do
+                if part and part.Parent then pcall(function() part.CastShadow = cast end) end
+            end
+        end
+        getgenv()._Z2nShadowSnapshot = nil
+        return
+    end
+    if not getgenv()._Z2nShadowSnapshot then
+        local snap = { GlobalShadows = lighting.GlobalShadows, Parts = {} }
+        for _, object in ipairs(game:GetDescendants()) do
+            if object:IsA("BasePart") then
+                snap.Parts[object] = object.CastShadow
+                pcall(function() object.CastShadow = false end)
+            end
+        end
+        pcall(function() lighting.GlobalShadows = false end)
+        getgenv()._Z2nShadowSnapshot = snap
+    end
+end
+
+getgenv()._Z2nUnlockAllStyles = function()
+    local classes = require(Shared.Config.Classes)
+    for name in pairs(classes) do
+        pcall(function() InventoryService.Equip:Fire("Style", name) end)
+    end
+end
+
+getgenv()._Z2nUnlockAllHeavies = function()
+    local classes = require(Shared.Config.Classes)
+    local weapons = require(Shared.Config.Weapons)
+    local fired = {}
+    for name, cfg in pairs(classes) do
+        if type(cfg) == "table" and type(cfg.Heavy) == "table" and not fired[name] then
+            fired[name] = true
+            pcall(function() InventoryService.Equip:Fire("Heavy", name) end)
+        end
+    end
+    for name in pairs(weapons) do
+        if not fired[name] then
+            fired[name] = true
+            pcall(function() InventoryService.Equip:Fire("Heavy", name) end)
+        end
+    end
+end
+
+getgenv()._Z2nSetSpot = function()
+    local root = CharacterController.Root
+    if root then getgenv()._Z2nSavedSpot = root.CFrame end
+end
+
+getgenv()._Z2nTeleportSpot = function()
+    local root = CharacterController.Root
+    local spot = getgenv()._Z2nSavedSpot
+    if root and spot then pcall(function() root.CFrame = spot end) end
+end
+
+getgenv()._Z2nRejoin = function()
+    local teleport = game:GetService("TeleportService")
+    pcall(function() teleport:TeleportToPlaceInstance(game.PlaceId, game.JobId, Players.LocalPlayer) end)
+end
+
+local function setNoStompDelay(value)
+    noStompDelay = value == true
+    getgenv().NoStompDelay = noStompDelay
+
+    if noStompDelay then
+        Attacks.Cooldowns.Stomp = 0
+        CombatConfig.Cooldowns.Stomp = 0
+    else
+        restoreStompCooldown()
+    end
+
+    if stompToggleButton then
+        stompToggleButton.Text = "NO STOMP DELAY: " .. (noStompDelay and "ON" or "OFF")
+    end
+    if refreshButtonStates then refreshButtonStates() end
+end
+
+-- ANTIWEAVE STUN: the game reports a weave counter through the local character
+-- attribute "WeaveStun". That state change stops the hit window and slows the
+-- current punch to 0.05x. Suppress that one transition so offense keeps its
+-- frames; every other state change still reaches the game untouched.
+--
+-- Opposite-side weaves set "WeaveFrames" on the target and show the white
+-- highlight. Strip that local visual and remember the punch, then resend it
+-- just after the frame window closes instead of losing it.
+local ANTI_WEAVE_READY_DELAY = 0.14
+local ANTI_WEAVE_QUEUE_LIFETIME = 0.45
+local ANTI_WEAVE_RETRY_COOLDOWN = 0.2
+
+getgenv()._Z2nAntiStats = { Queued = 0, Fired = 0, Stripped = 0, Suppressed = 0 }
+local antiStats = getgenv()._Z2nAntiStats
+
+local stateSignal = CharacterController.StateChanged
+local originalStateFire
+if stateSignal then
+    if not getgenv()._Z2nOriginalStateFire then
+        getgenv()._Z2nOriginalStateFire = stateSignal.Fire
+    end
+    originalStateFire = getgenv()._Z2nOriginalStateFire
+end
+
+local function restoreM1Speed()
+    local track = AttackState.Active.CurrentM1
+    if track and track.IsPlaying then
+        pcall(function() track:AdjustSpeed(punchSpeed or defaultPunch()) end)
+    end
+end
+
+local function clearWeaveStunState()
+    pcall(function()
+        local character = CharacterController.Character
+        if character then character:SetAttribute("WeaveStun", false) end
+        restoreM1Speed()
+    end)
+end
+
+local function stripWeaveVisual(character)
+    if not character then return end
+    pcall(function()
+        -- Keep the replicated WeaveFrames attribute: it is the timing signal
+        -- for the server-side opening. Only remove the local white highlight.
+        for _, name in ipairs({ "WeaveHIGHLIGHT", "WEAVE_DEBUG" }) do
+            local object = character:FindFirstChild(name)
+            if object then
+                object:Destroy()
+                antiStats.Stripped += 1
+            end
+        end
+    end)
+end
+
+local function queueAntiWeaveRetry(character, part, hitPoint)
+    if not antiWeaveStun then return end
+    if not character or character == CharacterController.Character then return end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not humanoid or humanoid.Health <= 0 then return end
+
+    local entry = antiWeaveRetries[character]
+    if entry then
+        -- Keep the original timing and frame observation, but track the
+        -- moving target so the retry is aimed at where they are now.
+        entry.Part = part
+        entry.Point = hitPoint
+        return
+    end
+
+    local now = os.clock()
+    antiWeaveRetries[character] = {
+        Part = part,
+        Point = hitPoint,
+        Queued = now,
+        ReadyAt = now + ANTI_WEAVE_READY_DELAY,
+        WasFramed = false,
+    }
+    antiStats.Queued += 1
+end
+
+local function fireAntiWeaveRetry(character, entry)
+    if not antiWeaveStun then return true end
+
+    local now = os.clock()
+    if now < nextAntiWeaveSwing then return false end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not humanoid or humanoid.Health <= 0 then return true end
+
+    local root = character:FindFirstChild("HumanoidRootPart")
+    local part = root or (entry.Part and entry.Part.Parent and entry.Part)
+    if not part or not part.Parent then return true end
+
+    local localRoot = CharacterController.Root
+    local range = getgenv().AuraRange or auraRange
+    if localRoot and root and (root.Position - localRoot.Position).Magnitude > range then
+        return true
+    end
+
+    local hitPoint = entry.Point or part.Position
+    if root then
+        hitPoint = root.Position + root.Velocity * 0.12
+    end
+
+    AttackState.Active.Seq += 1
+    local sequence = AttackState.Active.Seq
+    pcall(function()
+        CombatService.Swing:Fire(sequence, "Attack", "RightHand")
+    end)
+    pcall(function()
+        CombatService.HitReport:Fire(sequence, part, hitPoint)
+    end)
+
+    nextAntiWeaveSwing = now + ANTI_WEAVE_RETRY_COOLDOWN
+    auraLastSwing = now
+    antiStats.Fired += 1
+    return true
+end
+
+local function serviceAntiWeaveRetries()
+    if not antiWeaveStun then return end
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= Players.LocalPlayer and player.Character then
+            stripWeaveVisual(player.Character)
+        end
+    end
+
+    local now = os.clock()
+    for character, entry in pairs(antiWeaveRetries) do
+        if not character or not character.Parent then
+            antiWeaveRetries[character] = nil
+        else
+            -- Read before stripping: WeaveFrames is the server's timing signal.
+            local framed = character:GetAttribute("WeaveFrames") == true
+            if framed then entry.WasFramed = true end
+            stripWeaveVisual(character)
+
+            if now - entry.Queued > ANTI_WEAVE_QUEUE_LIFETIME then
+                antiWeaveRetries[character] = nil
+            elseif entry.WasFramed and not framed and now >= entry.ReadyAt then
+                if fireAntiWeaveRetry(character, entry) then
+                    antiWeaveRetries[character] = nil
+                end
+            end
+        end
+    end
+end
+
+local function setAntiWeaveStun(value)
+    antiWeaveStun = value == true
+    getgenv().AntiWeaveStun = antiWeaveStun
+
+    if antiWeaveStun then
+        clearWeaveStunState()
+        pcall(serviceAntiWeaveRetries)
+    else
+        table.clear(antiWeaveRetries)
+        nextAntiWeaveSwing = 0
+    end
+
+    if antiWeaveToggleButton then
+        antiWeaveToggleButton.Text = "ANTIWEAVE STUN: " .. (antiWeaveStun and "ON" or "OFF")
+    end
+    if refreshButtonStates then refreshButtonStates() end
+end
+
+-- AUTO WEAVE (REACTIVE): low-latency watchers on nearby Animators detect
+-- attack-windup animation IDs; a per-frame position-delta check catches closing
+-- spikes. Either signal opens a short critical window and dispatches the same
+-- CombatService.Weave signal the game uses. No custom outline is created. The
+-- game's Play path is used only to make its real highlight, then its dodge
+-- animation and BodyPosition are removed immediately, so there is no bend or
+-- glide and manual weaving still works. The server owns the real frames.
+-- Check the real Fight tool instead of CharacterController.FistsUp, because
+-- Kill Aura intentionally overrides that method to keep fists visually down.
+getgenv()._Z2nAutoWeaveFistsUp = function()
+    local character = CharacterController.Character or Players.LocalPlayer.Character
+    return character ~= nil and character:FindFirstChild("Fight") ~= nil
+end
+
+-- Clearing WeaveStun only stops the game's local slow/cancel state. Setting
+-- WeaveFrames locally would be a fake debug highlight, not real protection,
+-- because the server owns that attribute for hit validation.
+local function clearLocalWeaveStun()
+    local character = CharacterController.Character
+    if not character then return end
+    pcall(function()
+        if character:GetAttribute("WeaveStun") then
+            character:SetAttribute("WeaveStun", false)
+        end
+    end)
+end
+
+-- Fire the game's real weave signal through its own Play path, then immediately
+-- throw away the dodge animation and BodyPosition. The white body visual comes
+-- from the game's own WeaveHighlight asset and is managed separately. A false
+-- reset is sent first when the frame window needs re-arming; the game only
+-- opens a new window on a true edge.
+getgenv()._Z2nFireWeaveVisual = function(rearm)
+    local active = AttackState.Active
+    local root = CharacterController.Root
+    if not active or not root then return false end
+    if active.Weaving or active.CurrentWeave then return false end
+
+    if rearm then
+        pcall(function() CombatService.Weave:Fire(false) end)
+    end
+
+    local before = active.CurrentWeave
+    local didPlay = false
+
+    -- The Weave.Play hook starts Weave Glide for real manual weaves. Auto Weave
+    -- deliberately has no visible movement, so mark this scripted visual pulse.
+    getgenv()._Z2nAutoWeaveVisualPlay = true
+    pcall(function()
+        active.Weaving = true
+        Weave.Play("Front", root.CFrame * CFrame.new(0, 0, -2.2))
+        didPlay = active.CurrentWeave ~= before
+    end)
+    getgenv()._Z2nAutoWeaveVisualPlay = false
+
+    pcall(function() Movers.Remove(root, "WeaveMove") end)
+    pcall(function()
+        if active.CurrentWeave and active.CurrentWeave ~= before then
+            active.CurrentWeave:Stop()
+        end
+    end)
+
+    active.CurrentWeave = before
+    active.Weaving = false
+    active.WeavedInDirection = nil
+    active.WeaveMoveDebounce = false
+
+    if not didPlay then
+        pcall(function() CombatService.Weave:Fire(true) end)
+    end
+    pcall(clearLocalWeaveStun)
+    return true
+end
+
+getgenv()._Z2nDestroyAutoWeaveVisual = function()
+    local character = CharacterController.Character
+    if not character then return end
+    -- The game's effect leaves a 0.4s highlight clone behind on every weave.
+    -- Rapid auto pulses overlap into a solid white body, so clear all local
+    -- clones and drive one controlled copy instead.
+    for _, object in ipairs(character:GetChildren()) do
+        if object.Name == "WeaveHIGHLIGHT" then
+            pcall(function() object:Destroy() end)
+        end
+    end
+end
+
+getgenv()._Z2nClearForeignWeaveHighlights = function()
+    local character = CharacterController.Character
+    if not character then return end
+    -- Each real weave pulse creates its own 0.4s clone. Left alone they stack
+    -- into a solid white outline, so keep only the highlight we control.
+    for _, object in ipairs(character:GetChildren()) do
+        if object.Name == "WeaveHIGHLIGHT"
+            and object:GetAttribute("Z2nWeaveVisual") ~= true then
+            pcall(function() object:Destroy() end)
+        end
+    end
+end
+
+getgenv()._Z2nEnsureAutoWeaveVisual = function()
+    local character = CharacterController.Character
+    if not character then return nil end
+
+    local visual = character:FindFirstChild("WeaveHIGHLIGHT")
+    if visual and visual:IsA("Highlight") and visual:GetAttribute("Z2nWeaveVisual") then
+        return visual
+    end
+    if visual then pcall(function() visual:Destroy() end) end
+
+    -- Clone the game's own VFX asset. This is not a custom outline; it is the
+    -- same white body highlight the game uses for a real weave.
+    local assets = require(Shared.Config.Assets)
+    local source = assets.VFX and assets.VFX:FindFirstChild("WeaveHighlight")
+    if not source then return nil end
+
+    pcall(function()
+        visual = source:Clone()
+        visual.Name = "WeaveHIGHLIGHT"
+        visual:SetAttribute("Z2nWeaveVisual", true)
+        visual.Enabled = false
+        visual.Parent = character
+    end)
+
+    return visual and visual.Parent == character and visual:IsA("Highlight") and visual or nil
+end
+
+local function maintainAutoWeaveVisual()
+    -- Auto Weave always flashes, even if Unbreakable is also on. Only a lone
+    -- Unbreakable Weave holds the same real highlight solid.
+    local character = CharacterController.Character
+    local active = (autoWeave or unbreakableWeave) and character
+        and CharacterController:IsAlive()
+        and getgenv()._Z2nAutoWeaveFistsUp() and not CharacterController:Is("Occupied")
+    if not active then
+        getgenv()._Z2nDestroyAutoWeaveVisual()
+        return
+    end
+
+    pcall(clearLocalWeaveStun)
+    pcall(function() getgenv()._Z2nClearForeignWeaveHighlights() end)
+
+    pcall(function()
+        local visual = getgenv()._Z2nEnsureAutoWeaveVisual()
+        if visual then
+            local manualWeave = AttackState.Active.Weaving or AttackState.Active.CurrentWeave
+            local flicker = autoWeave
+            -- Higher AUTO WEAVE SPEED means a faster visible blink. The old
+            -- fixed 20Hz strobe looked solid, so the slider now drives it.
+            local blinkHz = math.clamp(
+                (getgenv().AutoWeaveSpeed or autoWeaveSpeed) * AUTO_WEAVE_FLICKER_HZ,
+                AUTO_WEAVE_MIN_SPEED, AUTO_WEAVE_MAX_SPEED
+            )
+            local phase = (os.clock() * blinkHz) % 1
+            visual.Enabled = manualWeave == true or not flicker
+                or phase < AUTO_WEAVE_FLASH_DUTY
+        end
+    end)
+end
+
+local function releaseAutoWeaveSignal()
+    getgenv()._Z2nDestroyAutoWeaveVisual()
+    if not autoWeaveSignaled then return end
+    autoWeaveSignaled = false
+    getgenv()._Z2nNextWeaveRearmAt = 0
+    pcall(function() CombatService.Weave:Fire(false) end)
+end
+
+local function disconnectAutoWeaveConnection(connection)
+    pcall(function() connection:Disconnect() end)
+    local registry = getgenv()._Z2nAutoWeaveConnections or {}
+    for index, registered in ipairs(registry) do
+        if registered == connection then
+            table.remove(registry, index)
+            break
+        end
+    end
+end
+
+local function clearAutoWeaveWatch()
+    for animator, entry in pairs(autoWeaveWatch) do
+        disconnectAutoWeaveConnection(entry.Connection)
+        autoWeaveWatch[animator] = nil
+    end
+    autoWeaveThreatUntil = 0
+    autoWeaveThreatRoot = nil
+    getgenv()._Z2nNextWeaveRearmAt = 0
+    getgenv()._Z2nAutoWeaveThreatAt = 0
+    releaseAutoWeaveSignal()
+end
+
+local function triggerAutoWeave(threatRoot)
+    if not autoWeave and not unbreakableWeave then return end
+
+    local root = CharacterController.Root
+    if not root or not CharacterController:IsAlive() then return end
+    if not getgenv()._Z2nAutoWeaveFistsUp() or CharacterController:Is("Occupied") then return end
+
+    local now = os.clock()
+    if now < nextAutoWeaveAt then return end
+
+    if threatRoot and threatRoot.Parent
+        and (threatRoot.Position - root.Position).Magnitude > AUTO_WEAVE_RANGE then
+        return
+    end
+
+    -- Send a false reset before re-armed pulses. The game grants weave frames
+    -- on the true edge, so constant true signals alone expire.
+    local rearm = autoWeaveSignaled and now >= getgenv()._Z2nNextWeaveRearmAt
+    if rearm then getgenv()._Z2nNextWeaveRearmAt = now + AUTO_WEAVE_REARM_COOLDOWN end
+
+    -- Use the game's own Play path for the real highlight, but strip the dodge
+    -- animation and mover immediately so there is no visible pose or glide.
+    pcall(function() getgenv()._Z2nFireWeaveVisual(rearm) end)
+    autoWeaveSignaled = true
+    autoWeaveThreatUntil = now + AUTO_WEAVE_CRITICAL_WINDOW
+    if threatRoot and threatRoot.Parent then autoWeaveThreatRoot = threatRoot end
+
+    -- Unbreakable Weave refreshes at the game's maximum rate. Rearm pulses use
+    -- two remote calls (false + true), so they are spaced to stay at/below the
+    -- game's 10/s weave remote limit.
+    local cooldown = unbreakableWeave and (1 / AUTO_WEAVE_MAX_SPEED) or autoWeaveCooldown
+    if rearm then cooldown = math.max(cooldown, AUTO_WEAVE_REARM_COOLDOWN) end
+    nextAutoWeaveAt = now + cooldown
+    getgenv()._Z2nAutoWeaveStats.Signals += 1
+    pcall(maintainAutoWeaveVisual)
+end
+
+local function incomingThreat(root, entry)
+    local myRoot = CharacterController.Root
+    if not myRoot or not root or not root.Parent then return false, 0, 0 end
+
+    local toMe = myRoot.Position - root.Position
+    toMe = Vector3.new(toMe.X, 0, toMe.Z)
+    local distance = toMe.Magnitude
+    if distance < 0.001 or distance > AUTO_WEAVE_RANGE then
+        return false, distance, 0
+    end
+
+    local direction = toMe.Unit
+    local facing = root.CFrame.LookVector:Dot(direction)
+    local closing = root.Velocity:Dot(direction)
+
+    -- Remote characters often replicate Velocity as zero or stale. Derive it
+    -- from their replicated position instead, which is always current enough.
+    if entry then
+        local sampleAt = os.clock()
+        local dt = math.max(sampleAt - (entry.LastSampleAt or sampleAt), 0.004)
+        local delta = root.Position - (entry.LastPosition or root.Position)
+        delta = Vector3.new(delta.X, 0, delta.Z)
+        entry.LastPosition = root.Position
+        entry.LastSampleAt = sampleAt
+        closing = delta:Dot(direction) / dt
+    end
+
+    local incoming = facing > 0.25 or closing > AUTO_WEAVE_MIN_CLOSING_SPEED * 0.4
+    return incoming, distance, closing
+end
+
+local function reportThreat(root, reason, force)
+    if (not autoWeave and not unbreakableWeave) or not root or not root.Parent then return end
+    local incoming, distance = incomingThreat(root)
+    if distance > AUTO_WEAVE_RANGE or (not force and not incoming) then return end
+
+    local now = os.clock()
+    if now >= (getgenv()._Z2nAutoWeaveThreatAt or 0) then
+        getgenv()._Z2nAutoWeaveStats[reason] += 1
+        getgenv()._Z2nAutoWeaveThreatAt = now + 0.05
+    end
+
+    autoWeaveThreatUntil = now + AUTO_WEAVE_CRITICAL_WINDOW
+    autoWeaveThreatRoot = root
+    triggerAutoWeave(root)
+end
+
+local function onAutoWeaveAnimation(animator, track)
+    if not autoWeave and not unbreakableWeave then return end
+    local entry = autoWeaveWatch[animator]
+    if not entry then return end
+
+    local ok, id = pcall(function()
+        local animation = track and track.Animation
+        return animation and tostring(animation.AnimationId):match("%d+") or nil
+    end)
+    if not ok or not id or not attackAnimationIds[id] then return end
+
+    -- AnimationPlayed is the earliest local signal that a nearby entity has
+    -- committed to a punch/heavy/stomp. React here instead of waiting for a
+    -- poll tick or for the human player to see the windup. A committed attack
+    -- animation is enough by itself; facing/velocity checks are too strict for
+    -- turning or lagging attackers.
+    reportThreat(entry.Root, "Windups", true)
+end
+
+local function syncAutoWeaveWatchers()
+    for animator, entry in pairs(autoWeaveWatch) do
+        local player = entry.Player
+        local character = player and player.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+
+        if not character or character ~= entry.Character or not animator.Parent
+            or not humanoid or humanoid.Health <= 0 or not root then
+            disconnectAutoWeaveConnection(entry.Connection)
+            autoWeaveWatch[animator] = nil
+        else
+            entry.Root = root
+        end
+    end
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= Players.LocalPlayer and player.Character then
+            local character = player.Character
+            local humanoid = character:FindFirstChildOfClass("Humanoid")
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
+            if animator and root and humanoid.Health > 0 and not autoWeaveWatch[animator] then
+                local connection = animator.AnimationPlayed:Connect(function(track)
+                    if getgenv()._Z2nHookGeneration == hookGeneration then
+                        onAutoWeaveAnimation(animator, track)
+                    end
+                end)
+                local registry = getgenv()._Z2nAutoWeaveConnections or {}
+                getgenv()._Z2nAutoWeaveConnections = registry
+                table.insert(registry, connection)
+                autoWeaveWatch[animator] = {
+                    Connection = connection,
+                    Player = player,
+                    Character = character,
+                    Root = root,
+                    LastPosition = root.Position,
+                    LastSampleAt = os.clock(),
+                    LastClosing = 0,
+                    NextAlertAt = 0,
+                }
+            end
+        end
+    end
+end
+
+local function maintainAutoWeave()
+    if not CharacterController.Root then return end
+
+    if not autoWeave and not unbreakableWeave then
+        autoWeaveThreatUntil = 0
+        autoWeaveThreatRoot = nil
+        releaseAutoWeaveSignal()
+        return
+    end
+
+    local fistsUp = getgenv()._Z2nAutoWeaveFistsUp() and not CharacterController:Is("Occupied")
+    if not fistsUp then
+        autoWeaveThreatUntil = 0
+        autoWeaveThreatRoot = nil
+        releaseAutoWeaveSignal()
+        return
+    end
+
+    -- Keep the event listeners attached before the next attack can start.
+    syncAutoWeaveWatchers()
+
+    local now = os.clock()
+
+    -- Closing spikes are checked every frame from replicated position deltas.
+    for _, entry in pairs(autoWeaveWatch) do
+        local root = entry.Root
+        local incoming, distance, closing = incomingThreat(root, entry)
+        local spike = incoming and closing > AUTO_WEAVE_MIN_CLOSING_SPEED
+            and closing - (entry.LastClosing or 0) > AUTO_WEAVE_MIN_CLOSING_SPEED * 0.5
+        local close = incoming and distance <= AUTO_WEAVE_RANGE * 0.6
+            and closing > AUTO_WEAVE_MIN_CLOSING_SPEED
+        entry.LastClosing = closing
+        if (spike or close) and now >= (entry.NextAlertAt or 0) then
+            entry.NextAlertAt = now + 0.18
+            reportThreat(root, "Spikes", true)
+        end
+    end
+
+    maintainAutoWeaveVisual()
+
+    -- Keep the game's real weave visual/frame signal alive for as long as the
+    -- Fight tool is out. Windups and spikes still force an immediate refresh;
+    -- this is the steady keepalive at AUTO WEAVE SPEED.
+    if now >= nextAutoWeaveAt then
+        triggerAutoWeave(nil)
+    end
+end
+
+-- Dedicated loop: the general speed/state loop can bail out early when one of
+-- its other pcall-guarded features errors. Auto Weave and Unbreakable Weave
+-- must never depend on that, so they get their own RenderStepped connection.
+getgenv()._Z2nAutoWeaveConnection = RunService.RenderStepped:Connect(function()
+    if getgenv()._Z2nHookGeneration ~= hookGeneration then return end
+    if getgenv().AutoWeave == true or getgenv().UnbreakableWeave == true then
+        local ok, err = pcall(maintainAutoWeave)
+        if not ok then
+            local now = os.clock()
+            if now >= (getgenv()._Z2nAutoWeaveErrorAt or 0) then
+                getgenv()._Z2nAutoWeaveErrorAt = now + 1
+                getgenv()._Z2nAutoWeaveLastError = tostring(err)
+            end
+        end
+    end
+end)
+table.insert(getgenv()._SpeedConnections, getgenv()._Z2nAutoWeaveConnection)
+
+local function setAutoWeave(value)
+    autoWeave = value == true
+    getgenv().AutoWeave = autoWeave
+    pcall(function() getgenv()._Z2nApplyAutoWeaveCooldowns() end)
+
+    nextAutoWeaveAt = 0
+    getgenv()._Z2nNextWeaveRearmAt = 0
+    if not autoWeave and not unbreakableWeave then
+        clearAutoWeaveWatch()
+        getgenv()._Z2nAutoWeaveThreatAt = 0
+    else
+        -- Attach listeners immediately when toggled on instead of waiting for
+        -- the next attack animation to start.
+        pcall(syncAutoWeaveWatchers)
+    end
+
+    if autoWeaveToggleButton then
+        autoWeaveToggleButton.Text = "AUTO WEAVE: " .. (autoWeave and "ON" or "OFF")
+    end
+    if refreshButtonStates then refreshButtonStates() end
+end
+
+getgenv().SetAutoWeave = setAutoWeave
+getgenv().GetAutoWeave = function() return autoWeave end
+
+local function setUnbreakableWeave(value)
+    unbreakableWeave = value == true
+    getgenv().UnbreakableWeave = unbreakableWeave
+    nextAutoWeaveAt = 0
+    getgenv()._Z2nNextWeaveRearmAt = 0
+    pcall(function() getgenv()._Z2nApplyAutoWeaveCooldowns() end)
+
+    if not autoWeave and not unbreakableWeave then
+        clearAutoWeaveWatch()
+        getgenv()._Z2nAutoWeaveThreatAt = 0
+    else
+        pcall(syncAutoWeaveWatchers)
+    end
+
+    local button = getgenv()._Z2nUnbreakableButton
+    if button then
+        button.Text = "UNBREAKABLE: " .. (unbreakableWeave and "ON" or "OFF")
+    end
+    if refreshButtonStates then refreshButtonStates() end
+end
+
+getgenv().SetUnbreakableWeave = setUnbreakableWeave
+getgenv().GetUnbreakableWeave = function() return unbreakableWeave end
+
+local function setAutoWeaveSpeed(value)
+    autoWeaveSpeed = math.clamp(math.floor(value + 0.5), AUTO_WEAVE_MIN_SPEED, AUTO_WEAVE_MAX_SPEED)
+    autoWeaveCooldown = 1 / autoWeaveSpeed
+    getgenv().AutoWeaveSpeed = autoWeaveSpeed
+    if autoWeaveSpeedRow then autoWeaveSpeedRow.Refresh(autoWeaveSpeed) end
+    if autoWeave then
+        -- This slider only drives the Auto Weave keepalive. Unbreakable Weave
+        -- always uses the game's maximum rate and ignores the stored value.
+        nextAutoWeaveAt = 0
+        getgenv()._Z2nNextWeaveRearmAt = 0
+    end
+end
+
+getgenv().SetAutoWeaveSpeed = setAutoWeaveSpeed
+getgenv().GetAutoWeaveSpeed = function() return autoWeaveSpeed end
+getgenv().GetAutoWeaveStats = function() return getgenv()._Z2nAutoWeaveStats end
+
+if stateSignal and originalStateFire then
+    stateSignal.Fire = function(signal, name, value, ...)
+        if getgenv()._Z2nHookGeneration ~= hookGeneration then
+            return originalStateFire(signal, name, value, ...)
+        end
+
+        if antiWeaveStun and name == "WeaveStun" and value == true then
+            antiStats.Suppressed += 1
+            pcall(clearWeaveStunState)
+            return
+        end
+
+        return originalStateFire(signal, name, value, ...)
+    end
+end
+
+local function applyFistVisibility()
+    if killAura then
+        -- Silent aura: keep the real Fight tool equipped for the server, but
+        -- keep your fists down locally and show no punch animation.
+        if not getgenv()._OriginalFistsUp then
+            getgenv()._OriginalFistsUp = CharacterController.FistsUp
+        end
+        getgenv()._AuraFistsDown = function() return false end
+        CharacterController.FistsUp = getgenv()._AuraFistsDown
+        getgenv()._AuraFistsOverride = true
+
+        pcall(function()
+            local animator = CharacterController.Animator
+            if animator then
+                for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+                    if track.IsPlaying and track.Priority == Enum.AnimationPriority.Action4 then
+                        track:Stop()
+                    end
+                end
+            end
+        end)
+    elseif not killAura and getgenv()._AuraFistsOverride and getgenv()._OriginalFistsUp then
+        CharacterController.FistsUp = getgenv()._OriginalFistsUp
+        getgenv()._AuraFistsOverride = false
+        getgenv()._AuraFistsDown = nil
+    end
+end
+
+local function setKillAura(value)
+    killAura = value == true
+    getgenv().KillAura = killAura
+
+    if killAura then
+        getgenv()._AuraArmedAt = os.clock()
+    end
+
+    applyFistVisibility()
+
+    if auraToggleButton then
+        auraToggleButton.Text = "KILL AURA: " .. (killAura and "ON" or "OFF")
+    end
+    if refreshButtonStates then refreshButtonStates() end
+end
+
+local function setMultiPunch(value)
+    multiPunch = value == true
+    getgenv().MultiPunch = multiPunch
+
+    applyFistVisibility()
+
+    if combatMultiPunchButton then
+        combatMultiPunchButton.Text = "MULTI-HIT: " .. (multiPunch and "ON" or "OFF")
+    end
+    if refreshButtonStates then refreshButtonStates() end
+end
+
+local function setAuraSpeed(value)
+    auraSpeed = math.clamp(math.floor(value + 0.5), AURA_MIN_SPEED, AURA_MAX_SPEED)
+    getgenv().AuraSpeed = auraSpeed
+    if auraSpeedRow then auraSpeedRow.Refresh(auraSpeed) end
+    pcall(function()
+        if getgenv()._RefreshAuraInfo then getgenv()._RefreshAuraInfo() end
+    end)
+end
+
+local function setAuraRange(value)
+    auraRange = math.clamp(
+        math.floor(value / AURA_RANGE_STEP + 0.5) * AURA_RANGE_STEP,
+        AURA_MIN_RANGE,
+        AURA_MAX_RANGE
+    )
+    getgenv().AuraRange = auraRange
+    if auraRangeRow then auraRangeRow.Refresh(auraRange) end
+end
+
+local function setMultiCount(value)
+    multiCount = math.clamp(math.floor(value + 0.5), MULTI_MIN_COUNT, MULTI_MAX_COUNT)
+    getgenv().MultiCount = multiCount
+    if combatMultiCountRow then combatMultiCountRow.Refresh(multiCount) end
+end
+
+local function clearVisualESP()
+    for _, player in ipairs(Players:GetPlayers()) do
+        local character = player.Character
+        if character then
+            for _, obj in ipairs(character:GetChildren()) do
+                if obj.Name == "SpeedPanelESP" then
+                    obj:Destroy()
+                end
+            end
+        end
+    end
+end
+
+local function maintainVisualESP()
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= Players.LocalPlayer and player.Character then
+            local character = player.Character
+            local highlight = character:FindFirstChild("SpeedPanelESP")
+            if highlight and not highlight:IsA("Highlight") then
+                highlight = nil
+            end
+
+            if not highlight then
+                highlight = Instance.new("Highlight")
+                highlight.Name = "SpeedPanelESP"
+                highlight.FillColor = Color3.fromRGB(255, 70, 70)
+                highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+                highlight.FillTransparency = 0.7
+                highlight.OutlineTransparency = 0.05
+                highlight.Parent = character
+            end
+
+            highlight.Adornee = character
+            highlight.Enabled = true
+        end
+    end
+end
+
+local function setVisualESP(value)
+    visualESP = value == true
+    getgenv().VisualESP = visualESP
+
+    if visualESP then
+        maintainVisualESP()
+    else
+        clearVisualESP()
+    end
+
+    if visualEspButton then
+        visualEspButton.Text = "PLAYER ESP: " .. (visualESP and "ON" or "OFF")
+    end
+    if refreshButtonStates then refreshButtonStates() end
+end
+
+-- Hitbox pipeline based on the supplied whitelist/root-resize system.
+-- The real HumanoidRootPart is enlarged locally; all visual adornments stay in
+-- a local folder instead of being parented inside the other player's character.
+HITBOX_MIN_ROOT_SIZE = 2
+HITBOX_MAX_ROOT_SIZE = 10
+
+local function hitboxRootSize()
+    return HITBOX_MIN_ROOT_SIZE
+        + (hitboxSize - HITBOX_MIN_SIZE)
+        * (HITBOX_MAX_ROOT_SIZE - HITBOX_MIN_ROOT_SIZE)
+        / (HITBOX_MAX_SIZE - HITBOX_MIN_SIZE)
+end
+
+local function hitboxReachFromSize(size)
+    -- One slider controls both the visible box and how far manual punches reach.
+    -- Size 1 reaches 3m, size 10 reaches 7m (server cap).
+    size = math.clamp(size or hitboxSize, HITBOX_MIN_SIZE, HITBOX_MAX_SIZE)
+    return HITBOX_MIN_REACH
+        + (size - HITBOX_MIN_SIZE)
+        * (HITBOX_MAX_REACH - HITBOX_MIN_REACH)
+        / (HITBOX_MAX_SIZE - HITBOX_MIN_SIZE)
+end
+
+local function applyCharacterNoCollide(character)
+    local props = {}
+    for _, part in pairs(character:GetChildren()) do
+        if part:IsA("BasePart") then
+            props[part] = {
+                CanCollide = part.CanCollide,
+                CanTouch = part.CanTouch,
+                CanQuery = part.CanQuery,
+            }
+            part.CanCollide = false
+            part.CanTouch = true
+            part.CanQuery = true
+        end
+    end
+    return props
+end
+
+local function restoreCharacterParts(entry)
+    if entry.PartProps then
+        for part, props in pairs(entry.PartProps) do
+            if part and part.Parent then
+                pcall(function()
+                    part.CanCollide = props.CanCollide
+                    part.CanTouch = props.CanTouch
+                    part.CanQuery = props.CanQuery
+                end)
+            end
+        end
+        entry.PartProps = nil
+    end
+end
+
+local function destroyHitboxAdornments(entry)
+    if entry.Surface then
+        pcall(function() entry.Surface:Destroy() end)
+        entry.Surface = nil
+    end
+    if entry.Wire then
+        pcall(function() entry.Wire:Destroy() end)
+        entry.Wire = nil
+    end
+    if entry.Box then
+        pcall(function() entry.Box:Destroy() end)
+        entry.Box = nil
+    end
+    if entry.Lines then
+        for _, line in ipairs(entry.Lines) do
+            if line and line.Parent then pcall(function() line:Destroy() end) end
+        end
+        entry.Lines = nil
+    end
+    if entry.Edges then
+        for _, edge in ipairs(entry.Edges) do
+            if edge then pcall(function() edge:Destroy() end) end
+        end
+        entry.Edges = nil
+    end
+    entry.EdgeSize = nil
+
+    -- Leftover cleanup from the older grid style.
+    if entry.Grid then
+        for _, line in ipairs(entry.Grid) do
+            if line then pcall(function() line:Destroy() end) end
+        end
+        entry.Grid = nil
+        entry.GridSize = nil
+    end
+    entry.BoxSize = nil
+end
+
+local function restoreHitboxEntry(entry)
+    pcall(function()
+        local root = entry.Root
+        if entry.Original and root and root.Parent then
+            root.Size = entry.Original.Size
+            root.Transparency = entry.Original.Transparency
+            root.CanCollide = entry.Original.CanCollide
+            root.CanTouch = entry.Original.CanTouch
+            root.CanQuery = entry.Original.CanQuery
+        end
+    end)
+    restoreCharacterParts(entry)
+    destroyHitboxAdornments(entry)
+    entry.Original = nil
+    entry.Root = nil
+    entry.Humanoid = nil
+    entry.Character = nil
+end
+
+local function clearHitboxes()
+    for _, entry in pairs(hitboxAnchors) do
+        pcall(function() restoreHitboxEntry(entry) end)
+    end
+    table.clear(hitboxAnchors)
+
+    if hitboxFolder then
+        pcall(function() hitboxFolder:Destroy() end)
+        hitboxFolder = nil
+    end
+    local leftover = workspace:FindFirstChild("Z2nHitboxes")
+    if leftover then
+        pcall(function() leftover:Destroy() end)
+    end
+
+    -- Remove only old-version objects that were parented inside characters.
+    for _, player in ipairs(Players:GetPlayers()) do
+        local character = player.Character
+        if character then
+            for _, obj in ipairs(character:GetChildren()) do
+                if obj.Name == "SpeedPanelHitbox"
+                    or obj.Name == "SpeedPanelHitboxSurface"
+                    or obj.Name == "SpeedPanelHitboxAnchor" then
+                    pcall(function() obj:Destroy() end)
+                end
+            end
+        end
+    end
+end
+getgenv()._Z2nRestoreHitboxes = clearHitboxes
+
+-- Real 3D box edges built from thin BoxHandleAdornments. AlwaysOnTop stays
+-- false so walls hide them; no flat billboard and no filled surface.
+local function buildHitboxEdges(folder, adornee, size, color, transparency)
+    local edges = {}
+    local h = size / 2
+    local thickness = math.clamp(size * 0.008, 0.04, 0.12)
+
+    local function add(from, to)
+        local delta = to - from
+        local length = delta.Magnitude
+        if length < 0.001 then return end
+
+        local edge = Instance.new("BoxHandleAdornment")
+        edge.Name = "Z2nHitboxEdge"
+        edge.Adornee = adornee
+        edge.Size = Vector3.new(thickness, thickness, length)
+        edge.CFrame = CFrame.new((from + to) / 2, to)
+        edge.Color3 = color
+        edge.Transparency = transparency
+        edge.AlwaysOnTop = false
+        edge.ZIndex = 1
+        edge.Parent = folder
+        table.insert(edges, edge)
+    end
+
+    -- 4 edges on each axis = a full 3D cube outline.
+    for _, sy in ipairs({ -1, 1 }) do
+        for _, sz in ipairs({ -1, 1 }) do
+            add(Vector3.new(-h, sy * h, sz * h), Vector3.new(h, sy * h, sz * h))
+        end
+    end
+    for _, sx in ipairs({ -1, 1 }) do
+        for _, sz in ipairs({ -1, 1 }) do
+            add(Vector3.new(sx * h, -h, sz * h), Vector3.new(sx * h, h, sz * h))
+        end
+    end
+    for _, sx in ipairs({ -1, 1 }) do
+        for _, sy in ipairs({ -1, 1 }) do
+            add(Vector3.new(sx * h, sy * h, -h), Vector3.new(sx * h, sy * h, h))
+        end
+    end
+
+    return edges
+end
+
+-- SMART HITBOX scores proximity/framing/line-of-sight and draws a local wire
+-- outline. It never fills or billboards the target.
+getgenv()._Z2nBuildEdges = buildHitboxEdges
+
+getgenv()._Z2nClearExtraBoxes = function()
+    local folder = workspace:FindFirstChild("Z2nSmartBoxes")
+    if folder then pcall(function() folder:Destroy() end) end
+    getgenv()._Z2nExtraBoxCache = {}
+end
+
+getgenv()._Z2nMaintainExtraBoxes = function()
+    if getgenv().Smartbox ~= true then
+        pcall(function() getgenv()._Z2nClearExtraBoxes() end)
+        return
+    end
+
+    local folder = workspace:FindFirstChild("Z2nSmartBoxes")
+    if not folder then
+        folder = Instance.new("Folder")
+        folder.Name = "Z2nSmartBoxes"
+        folder.Parent = workspace
+    end
+
+    local cache = getgenv()._Z2nExtraBoxCache or {}
+    getgenv()._Z2nExtraBoxCache = cache
+    local myRoot = CharacterController.Root
+    local candidates = {}
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= Players.LocalPlayer then
+            local character = player.Character
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if root and root:IsA("BasePart") and humanoid and humanoid.Health > 0 then
+                local entry = cache[character] or {}
+                if not entry.NativeSize then entry.NativeSize = root.Size end
+                cache[character] = entry
+                table.insert(candidates, {
+                    Character = character,
+                    Root = root,
+                    Humanoid = humanoid,
+                    Distance = myRoot and (root.Position - myRoot.Position).Magnitude or 0,
+                    Native = entry.NativeSize,
+                })
+            end
+        end
+    end
+
+    local chosen = {}
+    local scored = {}
+    for _, candidate in ipairs(candidates) do
+        if candidate.Distance <= 45 then
+            local facing = 0
+            if myRoot and candidate.Distance > 0 then
+                local direction = (candidate.Root.Position - myRoot.Position).Unit
+                facing = myRoot.CFrame.LookVector:Dot(direction)
+            end
+
+            local visible = true
+            pcall(function()
+                local params = RaycastParams.new()
+                params.FilterType = Enum.RaycastFilterType.Exclude
+                params.FilterDescendantsInstances = { CharacterController.Character, candidate.Root }
+                local hit = workspace:Raycast(
+                    myRoot and myRoot.Position or candidate.Root.Position,
+                    (candidate.Root.Position - (myRoot and myRoot.Position or candidate.Root.Position)).Unit
+                        * math.min(candidate.Distance, 60),
+                    params
+                )
+                if hit and hit.Instance and not hit.Instance:IsDescendantOf(candidate.Character) then
+                    visible = false
+                end
+            end)
+
+            local score = candidate.Distance - facing * 2 - (visible and 1.5 or 0)
+            table.insert(scored, { Candidate = candidate, Score = score })
+        end
+    end
+    table.sort(scored, function(a, b) return a.Score < b.Score end)
+
+    for i = 1, math.min(3, #scored) do
+        local candidate = scored[i].Candidate
+        local base = math.max(candidate.Native.X, candidate.Native.Y, candidate.Native.Z)
+        chosen[candidate.Character] = {
+            Mode = "Smart",
+            Root = candidate.Root,
+            Size = math.clamp(base + 0.5 + scored[i].Score * 0.05, 3, 8),
+            Color = getgenv()._Z2nAccentColor or Color3.fromRGB(255, 220, 80),
+        }
+    end
+
+    local active = {}
+    for character, info in pairs(chosen) do
+        active[character] = active[character] or {}
+        active[character][info.Mode] = true
+
+        local entry = cache[character] or {}
+        cache[character] = entry
+        entry.Boxes = entry.Boxes or {}
+
+        local boxEntry = entry.Boxes[info.Mode]
+        if not boxEntry or boxEntry.Size ~= info.Size
+            or not boxEntry.Edges[1] or boxEntry.Edges[1].Parent ~= folder then
+            if boxEntry and boxEntry.Edges then
+                for _, edge in ipairs(boxEntry.Edges) do
+                    if edge and edge.Parent then pcall(function() edge:Destroy() end) end
+                end
+            end
+            boxEntry = {
+                Size = info.Size,
+                Edges = getgenv()._Z2nBuildEdges(folder, info.Root, info.Size, info.Color, 0.25),
+            }
+            for _, edge in ipairs(boxEntry.Edges) do edge.Name = "Z2nSmartBoxEdge" end
+            entry.Boxes[info.Mode] = boxEntry
+        end
+
+        for _, edge in ipairs(boxEntry.Edges) do
+            edge.Adornee = info.Root
+            edge.Color3 = info.Color
+        end
+    end
+
+    for character, entry in pairs(cache) do
+        for mode, boxEntry in pairs(entry.Boxes or {}) do
+            if not active[character] or not active[character][mode] then
+                for _, edge in ipairs(boxEntry.Edges or {}) do
+                    if edge and edge.Parent then pcall(function() edge:Destroy() end) end
+                end
+                entry.Boxes[mode] = nil
+            end
+        end
+    end
+end
+
+local function isPlayerKnocked(player)
+    local live = workspace:FindFirstChild("Live")
+    local entry = live and live:FindFirstChild(player.Name)
+    local knocked = entry and entry:FindFirstChild("Knocked")
+    return knocked and knocked:IsA("BoolValue") and knocked.Value == true or false
+end
+
+local function maintainHitboxes()
+    local folder = getHitboxFolder()
+    local active = {}
+    local rootSize = hitboxRootSize()
+    local targetSize = Vector3.new(rootSize, rootSize, rootSize)
+    local lineTransparency = math.clamp(hitboxTransparency / 160, 0.02, 0.8)
+    local gridColor = getgenv()._Z2nAccentColor or Color3.fromRGB(170, 255, 90)
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= Players.LocalPlayer then
+            local character = player.Character
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+            if root and root:IsA("BasePart") and humanoid and humanoid.Health > 0
+                and not isPlayerKnocked(player) then
+                local entry = hitboxAnchors[player]
+                if entry and (entry.Root ~= root or entry.Character ~= character) then
+                    pcall(function() restoreHitboxEntry(entry) end)
+                    entry = nil
+                end
+                if not entry then
+                    entry = {}
+                    hitboxAnchors[player] = entry
+                end
+
+                if not entry.Original then
+                    entry.Original = {
+                        Size = root.Size,
+                        Transparency = root.Transparency,
+                        CanCollide = root.CanCollide,
+                        CanTouch = root.CanTouch,
+                        CanQuery = root.CanQuery,
+                    }
+                    entry.PartProps = applyCharacterNoCollide(character)
+                end
+
+                pcall(function()
+                    if root.Size ~= targetSize then root.Size = targetSize end
+                    -- Keep the root invisible: no fill, only the 3D box edges.
+                    root.Transparency = 1
+                    if root.CanCollide then root.CanCollide = false end
+                    if not root.CanTouch then root.CanTouch = true end
+                    if not root.CanQuery then root.CanQuery = true end
+                end)
+
+                if not entry.Edges or entry.EdgeSize ~= rootSize then
+                    if entry.Edges then
+                        for _, edge in ipairs(entry.Edges) do
+                            if edge then pcall(function() edge:Destroy() end) end
+                        end
+                    end
+                    entry.Edges = buildHitboxEdges(folder, root, rootSize, gridColor, lineTransparency)
+                    entry.EdgeSize = rootSize
+                else
+                    for _, edge in ipairs(entry.Edges) do
+                        edge.Adornee = root
+                        edge.Color3 = gridColor
+                        edge.Transparency = lineTransparency
+                    end
+                end
+
+                entry.Character = character
+                entry.Root = root
+                entry.Humanoid = humanoid
+                active[player] = true
+            end
+        end
+    end
+
+    for player, entry in pairs(hitboxAnchors) do
+        if not active[player] then
+            pcall(function() restoreHitboxEntry(entry) end)
+            hitboxAnchors[player] = nil
+        end
+    end
+end
+
+local function ensureHitboxFighting()
+    local character = CharacterController.Character
+    local humanoid = CharacterController.Humanoid
+    if not character or not humanoid then return false end
+
+    -- Equip the real tool and let the game set Fighting itself.
+    -- We no longer write the Fighting attribute directly.
+    local fight = Players.LocalPlayer.Backpack:FindFirstChild("Fight") or character:FindFirstChild("Fight")
+    if fight and fight.Parent ~= character then
+        pcall(function() humanoid:EquipTool(fight) end)
+        getgenv()._AuraArmedAt = os.clock()
+        return false
+    end
+    return true
+end
+
+local function setHitboxEnabled(value)
+    hitboxEnabled = value == true
+    getgenv().HitboxEnabled = hitboxEnabled
+
+    if hitboxEnabled then
+        maintainHitboxes()
+        pcall(ensureHitboxFighting)
+    else
+        clearHitboxes()
+    end
+
+    if hitboxToggleButton then
+        hitboxToggleButton.Text = "HITBOX: " .. (hitboxEnabled and "ON" or "OFF")
+    end
+    if refreshButtonStates then refreshButtonStates() end
+end
+
+local function setHitboxSize(value)
+    hitboxSize = math.clamp(math.floor(value + 0.5), HITBOX_MIN_SIZE, HITBOX_MAX_SIZE)
+    getgenv().HitboxSize = hitboxSize
+    if hitboxSizeRow then hitboxSizeRow.Refresh(hitboxSize) end
+    if hitboxEnabled then pcall(maintainHitboxes) end
+end
+
+local function setHitboxTransparency(value)
+    hitboxTransparency = math.clamp(
+        math.floor(value / HITBOX_TRANSPARENCY_STEP + 0.5) * HITBOX_TRANSPARENCY_STEP,
+        HITBOX_MIN_TRANSPARENCY,
+        HITBOX_MAX_TRANSPARENCY
+    )
+    getgenv().HitboxTransparency = hitboxTransparency
+    if hitboxTransparencyRow then hitboxTransparencyRow.Refresh(hitboxTransparency) end
+    if hitboxEnabled then pcall(maintainHitboxes) end
+end
+
+-- Instant cancel hooks. Each toggle only affects its own move.
+local originalWeavePlay = Weave.Play
+local originalWeaveSet = Weave.Set
+local originalStomp = Attacks.Stomp
+local originalM1 = Attacks.M1
+local originalHitWindowStart = HitWindow.Start
+local originalHitboxesStart = Hitboxes.Start
+
+getgenv()._OriginalWeavePlay = originalWeavePlay
+
+-- WEAVE GLIDE keeps the game's own weave animation, mover settings, and state
+-- changes. It only makes the game's own short BodyPosition last a little longer
+-- so the same weave lands slightly farther. It never restarts the animation or
+-- creates a mover when the game did not create one.
+getgenv()._Z2nExtendedWeaveTarget = function(root, target, extra)
+    if not root or not target or extra <= 0 then return target end
+
+    local offset = target.Position - root.Position
+    offset = Vector3.new(offset.X, 0, offset.Z)
+    local direction
+    if offset.Magnitude > 0.01 then
+        direction = offset.Unit
+    else
+        local look = root.CFrame.LookVector
+        direction = Vector3.new(look.X, 0, look.Z)
+        if direction.Magnitude <= 0.001 then direction = Vector3.new(0, 0, -1) end
+        direction = direction.Unit
+    end
+
+    return CFrame.new(target.Position + direction * extra)
+end
+
+getgenv()._Z2nApplyGlideMover = function(root, target, extra)
+    if not root or not target then return end
+
+    local mover = root:FindFirstChild("WeaveMove")
+    if not mover or not mover:IsA("BodyPosition") then return end
+
+    -- Keep the game's own P/D/force. A small lifetime increase is enough;
+    -- long movers overshoot and make the weave feel wild or stuck.
+    local properties = {
+        MaxForce = mover.MaxForce,
+        P = mover.P,
+        D = mover.D,
+        Position = target.Position,
+    }
+    local lifetime = math.clamp(0.1 + extra * 0.02, 0.1, 0.14)
+
+    Movers.Remove(root, "WeaveMove")
+    pcall(function()
+        Movers.Create("BodyPosition", "WeaveMove", properties, root, lifetime)
+    end)
+end
+
+Weave.Play = function(direction, target)
+    local root = CharacterController.Root
+    local active = AttackState.Active
+    local glideActive = getgenv()._Z2nHookGeneration == hookGeneration
+        and getgenv().WeaveGlide == true
+        and getgenv()._Z2nAutoWeaveVisualPlay ~= true
+        and active.Weaving == true
+        and root ~= nil
+    local extra = glideActive and math.clamp(getgenv().GlideDistance or 0.6, 0, 2) or 0
+    local playTarget = target
+    local hadMover = root:FindFirstChild("WeaveMove") ~= nil
+
+    if glideActive and extra > 0 then
+        pcall(function()
+            playTarget = getgenv()._Z2nExtendedWeaveTarget(root, target, extra)
+        end)
+    end
+
+    local results = table.pack(originalWeavePlay(direction, playTarget))
+
+    -- Only touch a mover the game created for this weave. If a previous mover
+    -- was already present, the game deliberately skips creating another one;
+    -- reusing it here would make repeated same-direction weaves slide wildly.
+    if glideActive and extra > 0 and not hadMover then
+        pcall(function() getgenv()._Z2nApplyGlideMover(root, playTarget, extra) end)
+    end
+
+    return table.unpack(results, 1, results.n)
+end
+
+getgenv()._OriginalWeaveSet = originalWeaveSet
+getgenv()._OriginalStomp = originalStomp
+getgenv()._OriginalM1 = originalM1
+getgenv()._OriginalHitWindowStart = originalHitWindowStart
+getgenv()._OriginalHitWindowStop = HitWindow.Stop
+getgenv()._OriginalHitWindowWire = HitWindow.Wire
+getgenv()._OriginalHitboxesStart = originalHitboxesStart
+getgenv()._OriginalCombatSwingFire = CombatService.Swing.Fire
+
+-- NO ATTACK DELAY also has to open the recovery gate before heavy/shove/slam.
+-- M1 and Stomp are handled in their own wrappers below.
+getgenv()._Z2nOriginalExtraAttacks = {}
+for _, name in ipairs({ "Heavy", "Shove", "Slam" }) do
+    local fn = Attacks[name]
+    if type(fn) == "function" then
+        getgenv()._Z2nOriginalExtraAttacks[name] = fn
+        Attacks[name] = function(...)
+            if getgenv()._Z2nHookGeneration == hookGeneration
+                and getgenv().NoAttackDelay == true then
+                clearAttackState()
+            end
+            return fn(...)
+        end
+    end
+end
+
+-- MULTI-PUNCH follows the exact part the game's own fist hitbox detected.
+-- The first hit is the real punch; these are the extra swings for one click.
+local function fireManualMultiPunch(part, point)
+    if not multiPunch or multiCount <= MULTI_MIN_COUNT then return end
+    if not part or not part.Parent then return end
+
+    local character = part:FindFirstAncestorOfClass("Model")
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local player = character and Players:GetPlayerFromCharacter(character)
+    if not humanoid or humanoid.Health <= 0 then return end
+    if not player or player == Players.LocalPlayer then return end
+
+    local hitPoint = point and point.Position or part.Position
+
+    for i = 2, multiCount do
+        -- Space extras like normal punches so the server does not see a burst.
+        task.delay(AURA_SWING_DELAY * (i - 1), function()
+            if not multiPunch then return end
+            if not part.Parent then return end
+            if humanoid.Health <= 0 then return end
+
+            AttackState.Active.Seq += 1
+            local sequence = AttackState.Active.Seq
+
+            pcall(function()
+                CombatService.Swing:Fire(sequence, "Attack", "RightHand")
+            end)
+            pcall(function()
+                CombatService.HitReport:Fire(sequence, part, hitPoint)
+            end)
+        end)
+    end
+end
+
+-- Mark only real fist swings so heavies/slams never trigger multi-hit.
+HitWindow.Start = function(...)
+    if getgenv()._Z2nHookGeneration ~= hookGeneration then
+        return originalHitWindowStart(...)
+    end
+
+    local args = table.pack(...)
+    if args[1] == "Attack" and multiPunch and multiCount > MULTI_MIN_COUNT then
+        activeManualAttack = "Attack"
+        activeManualToken = multiClickToken
+    else
+        activeManualAttack = nil
+        activeManualToken = nil
+        getgenv()._Z2nManualWindowExpires = 0
+    end
+
+    -- RaycastHitbox connects on a later Heartbeat, so the manual window has to
+    -- stay open after Start returns. HitWindow.Stop (or the deadline) closes it.
+    if activeManualAttack then
+        getgenv()._Z2nManualWindowExpires = os.clock() + 3
+    end
+
+    return originalHitWindowStart(...)
+end
+
+HitWindow.Stop = function(...)
+    if getgenv()._Z2nHookGeneration ~= hookGeneration then
+        return getgenv()._OriginalHitWindowStop(...)
+    end
+
+    activeManualAttack = nil
+    activeManualToken = nil
+    getgenv()._Z2nManualWindowExpires = 0
+    return getgenv()._OriginalHitWindowStop(...)
+end
+
+-- The game unlocks attacks with a fixed wait after the Stop marker, which
+-- ignores animation speed. NO ATTACK DELAY opens that gate immediately; without
+-- it, the existing fast-stomp recovery is preserved.
+HitWindow.Wire = function(...)
+    if getgenv()._Z2nHookGeneration ~= hookGeneration then
+        return getgenv()._OriginalHitWindowWire(...)
+    end
+
+    local args = table.pack(...)
+    local isStomp = args[2] == "Stomp"
+    if isStomp or getgenv().NoAttackDelay == true then
+        for i = 2, args.n do
+            if typeof(args[i]) == "function" then
+                local callback = args[i]
+                args[i] = function(...)
+                    local results = table.pack(callback(...))
+                    if getgenv().NoAttackDelay == true then
+                        AttackState.Active.CanAttack = true
+                    elseif isStomp then
+                        local cancels = AttackState.Active.Cancels
+                        local speed = getgenv().StompSpeed or DEFAULT_STOMP
+                        if speed <= 0 then speed = DEFAULT_STOMP end
+                        task.delay(0.45 / speed, function()
+                            if getgenv()._Z2nHookGeneration == hookGeneration
+                                and AttackState.Active.Cancels == cancels then
+                                AttackState.Active.CanAttack = true
+                            end
+                        end)
+                    end
+                    return table.unpack(results, 1, results.n)
+                end
+                break
+            end
+        end
+    end
+
+    return getgenv()._OriginalHitWindowWire(table.unpack(args, 1, args.n))
+end
+
+-- One swing = one hit per character. The enlarged HRP can let the game's own
+-- raycast report several parts on the same character; drop those duplicates so
+-- hitbox never turns into an accidental multi-hit.
+local function hitOwner(part)
+    local node = part
+    while node do
+        if node:IsA("Model") and node:FindFirstChildOfClass("Humanoid") then
+            return node
+        end
+        node = node.Parent
+    end
+    return part
+end
+
+Hitboxes.Start = function(parts, onHit, ...)
+    if getgenv()._Z2nHookGeneration ~= hookGeneration then
+        return originalHitboxesStart(parts, onHit, ...)
+    end
+
+    local token = activeManualToken
+    local windowOpen = os.clock() <= (getgenv()._Z2nManualWindowExpires or 0)
+    local punchEligible = windowOpen
+        and activeManualAttack == "Attack"
+        and token ~= nil
+        and token ~= multiLastFiredToken
+        and multiPunch
+        and multiCount > MULTI_MIN_COUNT
+    local seen = {}
+
+    local wrapped = function(part, point, ...)
+        if not part then return nil end
+
+        local key = hitOwner(part)
+        if seen[key] then return nil end
+        seen[key] = true
+
+        local result = onHit(part, point, ...)
+
+        -- Manual punches that connect during an enemy weave are swallowed by
+        -- the server. Queue the same connect for a retry once the frame closes.
+        if antiWeaveStun and getgenv()._Z2nHookGeneration == hookGeneration then
+            pcall(function()
+                if key:GetAttribute("WeaveFrames") == true then
+                    queueAntiWeaveRetry(key, part, point)
+                    stripWeaveVisual(key)
+                end
+            end)
+        end
+
+        if punchEligible and token ~= multiLastFiredToken then
+            multiLastFiredToken = token
+            pcall(function() fireManualMultiPunch(part, point) end)
+        end
+        return result
+    end
+
+    return originalHitboxesStart(parts, wrapped, ...)
+end
+
+-- Weave toggle only: cancel the current punch/strike into a weave.
+Weave.Set = function(enabled)
+    if getgenv()._Z2nHookGeneration ~= hookGeneration then
+        return originalWeaveSet(enabled)
+    end
+
+    if not noWeaveDelay or not enabled then
+        return originalWeaveSet(enabled)
+    end
+
+    clearAttackState()
+    return originalWeaveSet(enabled)
+end
+
+-- Stomp toggle only: cancel the current move so stomps can be repeated instantly.
+Attacks.Stomp = function(...)
+    if getgenv()._Z2nHookGeneration ~= hookGeneration then
+        local results = table.pack(originalStomp(...))
+        getgenv()._Z2nApplyStompSpeedNow()
+        return table.unpack(results, 1, results.n)
+    end
+
+    -- One token per stomp press so speed recovery never schedules the same
+    -- unlock twice.
+    getgenv()._Z2nStompToken = getgenv()._Z2nStompToken + 1
+
+    if not noStompDelay and getgenv().NoAttackDelay ~= true then
+        local results = table.pack(originalStomp(...))
+        getgenv()._Z2nApplyStompSpeedNow()
+        return table.unpack(results, 1, results.n)
+    end
+
+    -- Stop the dodge animation first so a stomp never leaves you held in a weave.
+    if AttackState.Active.Weaving or AttackState.Active.CurrentWeave then
+        pcall(function() Weave.Reset() end)
+    end
+
+    clearAttackState()
+    local results = table.pack(originalStomp(...))
+    getgenv()._Z2nApplyStompSpeedNow()
+    return table.unpack(results, 1, results.n)
+end
+
+-- Stomp toggle also allows punching straight back out of a stomp.
+Attacks.M1 = function(...)
+    if getgenv()._Z2nHookGeneration ~= hookGeneration then
+        return originalM1(...)
+    end
+
+    if noStompDelay or getgenv().NoAttackDelay == true then
+        clearAttackState()
+    end
+
+    if multiPunch and multiCount > MULTI_MIN_COUNT then
+        multiClickToken = multiClickToken + 1
+    end
+
+    return originalM1(...)
+end
+
+getgenv()._NoWeaveHookActive = true
+
+getgenv().SetNoWeaveDelay = setNoWeaveDelay
+getgenv().GetNoWeaveDelay = function() return noWeaveDelay end
+getgenv().SetNoStompDelay = setNoStompDelay
+getgenv().GetNoStompDelay = function() return noStompDelay end
+getgenv().SetAntiWeaveStun = setAntiWeaveStun
+getgenv().GetAntiWeaveStun = function() return antiWeaveStun end
+getgenv().SetKillAura = setKillAura
+getgenv().GetKillAura = function() return killAura end
+getgenv().SetMultiPunch = setMultiPunch
+getgenv().GetMultiPunch = function() return multiPunch end
+getgenv().SetMultiCount = setMultiCount
+getgenv().GetMultiCount = function() return multiCount end
+getgenv().SetAuraSpeed = setAuraSpeed
+getgenv().GetAuraSpeed = function() return auraSpeed end
+getgenv().SetAuraRange = setAuraRange
+getgenv().GetAuraRange = function() return auraRange end
+getgenv().SetVisualESP = setVisualESP
+getgenv().GetVisualESP = function() return visualESP end
+getgenv().SetHitboxEnabled = setHitboxEnabled
+getgenv().GetHitboxEnabled = function() return hitboxEnabled end
+getgenv().SetHitboxSize = setHitboxSize
+getgenv().GetHitboxSize = function() return hitboxSize end
+getgenv().SetHitboxTransparency = setHitboxTransparency
+getgenv().GetHitboxTransparency = function() return hitboxTransparency end
+getgenv().WeaveMacro = nil
+getgenv().SetWeaveMacro = nil
+getgenv().GetWeaveMacro = nil
+getgenv()._MacroFires = nil
+
+local function setPunch(value)
+    punchSpeed = round(value)
+    getgenv().PunchSpeed = punchSpeed
+
+    pcall(function()
+        local cfg = Classes[currentStyle()]
+        if cfg and type(cfg.Speed) == "number" then
+            cfg.Speed = punchSpeed
+        end
+        local track = AttackState.Active.CurrentM1
+        if track and track.IsPlaying and track.Speed ~= punchSpeed then
+            track:AdjustSpeed(punchSpeed)
+        end
+    end)
+
+    if punchRow then pcall(punchRow.Refresh, punchSpeed) end
+end
+
+local function setStomp(value)
+    stompSpeed = round(value)
+    getgenv().StompSpeed = stompSpeed
+
+    pcall(function() getgenv()._Z2nApplyStompSpeedNow() end)
+    pcall(function() getgenv()._Z2nRestoreStompCooldown() end)
+
+    if stompRow then pcall(stompRow.Refresh, stompSpeed) end
+end
+
+local function resetAll()
+    setPunch(defaultPunch())
+    setStomp(DEFAULT_STOMP)
+end
+
+getgenv().SetPunchSpeed = setPunch
+getgenv().GetPunchSpeed = function() return punchSpeed end
+getgenv().SetStompSpeed = setStomp
+getgenv().GetStompSpeed = function() return stompSpeed end
+getgenv().ResetSpeedPanel = resetAll
+
+---------------------------------------------------------------------
+-- SAFETY / PERSISTENT CONFIG / FIXED HOTKEYS
+---------------------------------------------------------------------
+getgenv()._Z2nBool = function(value)
+    if type(value) == "boolean" then return value end
+    local text = tostring(value or ""):lower()
+    return text == "true" or text == "1" or text == "on" or text == "yes"
+end
+
+getgenv()._Z2nPanic = function()
+    pcall(function() setKillAura(false) end)
+    pcall(function() setMultiPunch(false) end)
+    pcall(function() setAutoWeave(false) end)
+    pcall(function() setUnbreakableWeave(false) end)
+    pcall(function() setVisualESP(false) end)
+    pcall(function() setHitboxEnabled(false) end)
+    pcall(function() setNoWeaveDelay(false) end)
+    pcall(function() setNoStompDelay(false) end)
+    pcall(function() setAntiWeaveStun(false) end)
+    pcall(function()
+        getgenv()._Z2nSetExtra("NoAttackDelay", false, "NO ATTACK DELAY",
+            getgenv()._Z2nExtraButtons.NoAttackDelay)
+    end)
+    pcall(function()
+        getgenv()._Z2nSetExtra("Smartbox", false, "SMART HITBOX",
+            getgenv()._Z2nExtraButtons.Smartbox)
+    end)
+    pcall(function()
+        getgenv()._Z2nSetExtra("AutoConnect", false, "AUTO CONNECT",
+            getgenv()._Z2nExtraButtons.AutoConnect)
+    end)
+    pcall(function()
+        getgenv()._Z2nSetExtra("WeaveGlide", false, "WEAVE GLIDE",
+            getgenv()._Z2nExtraButtons.WeaveGlide)
+    end)
+    pcall(function()
+        getgenv()._Z2nSetExtra("Headless", false, "HEADLESS",
+            getgenv()._Z2nExtraButtons.Headless)
+    end)
+    pcall(function()
+        getgenv()._Z2nSetExtra("RemoveHeadAccessories", false,
+            "REMOVE HEAD ACCESSORIES", getgenv()._Z2nExtraButtons.RemoveHeadAccessories)
+    end)
+    pcall(function() getgenv()._Z2nSetLoopSpeed(0) end)
+    pcall(resetAll)
+    pcall(function()
+        if getgenv().ClearZ2nStyleOverride then getgenv().ClearZ2nStyleOverride() end
+    end)
+    pcall(function()
+        local root = CharacterController.Root
+        if root then
+            pcall(function() Movers.Remove(root, "WeaveMove") end)
+            pcall(function() Movers.Remove(root, "SwingMove") end)
+        end
+    end)
+    pcall(function()
+        for _, name in ipairs({ "Z2nHitboxes", "Z2nSmartBoxes" }) do
+            local folder = workspace:FindFirstChild(name)
+            if folder then folder:Destroy() end
+        end
+    end)
+    pcall(function()
+        for _, obj in ipairs(workspace:GetDescendants()) do
+            if obj:IsA("Highlight")
+                and (obj.Name == "WeaveHIGHLIGHT" or obj.Name == "AutoWeaveHIGHLIGHT") then
+                pcall(function() obj:Destroy() end)
+            end
+        end
+    end)
+    pcall(function()
+        local character = CharacterController.Character
+        local fight = character and character:FindFirstChild("Fight")
+        if fight then fight.Parent = Players.LocalPlayer.Backpack end
+    end)
+    pcall(function() if getgenv()._RefreshAuraInfo then getgenv()._RefreshAuraInfo() end end)
+    pcall(function() if refreshButtonStates then refreshButtonStates() end end)
+    return true
+end
+getgenv().PanicZ2n = getgenv()._Z2nPanic
+
+getgenv()._Z2nDefaultKeybinds = "Menu=RightShift;Panic=Insert;Premium=P"
+getgenv()._Z2nKeybindString = getgenv()._Z2nDefaultKeybinds
+getgenv()._Z2nKeybinds = {}
+
+getgenv()._Z2nApplyKeybindString = function(text)
+    local map, count = {}, 0
+    for entry in tostring(text):gmatch("[^;]+") do
+        local key, code = entry:match("^%s*([%w_]+)%s*=%s*([%w]+)%s*$")
+        if key and code then
+            local ok, enum = pcall(function() return Enum.KeyCode[code] end)
+            if ok and enum then
+                map[key] = enum
+                count = count + 1
+            end
+        end
+    end
+    getgenv()._Z2nKeybinds = map
+    getgenv()._Z2nKeybindString = tostring(text)
+    return count
+end
+
+getgenv()._Z2nConfigOrder = {
+    "PunchSpeed", "StompSpeed", "HeavySpeed", "SlamSpeed",
+    "AuraSpeed", "AuraRange", "AutoWeaveSpeed", "HitboxSize",
+    "HitboxTransparency", "MultiCount", "GlideDistance", "LoopSpeed",
+    "NoWeaveDelay", "NoStompDelay", "AntiWeaveStun", "AutoWeave",
+    "UnbreakableWeave", "KillAura", "MultiPunch", "VisualESP",
+    "HitboxEnabled", "Smartbox", "AutoConnect", "NoAttackDelay",
+    "WeaveGlide", "Headless", "RemoveHeadAccessories",
+    "MenuColor", "PremiumUI",
+}
+
+getgenv()._Z2nConfigSetters = {
+    PunchSpeed = function(v) setPunch(tonumber(v) or defaultPunch()) end,
+    StompSpeed = function(v) setStomp(tonumber(v) or DEFAULT_STOMP) end,
+    HeavySpeed = function(v)
+        if tonumber(v) then getgenv()._Z2nSetHeavySpeed(tonumber(v)) end
+    end,
+    SlamSpeed = function(v)
+        if tonumber(v) then getgenv()._Z2nSetSlamSpeed(tonumber(v)) end
+    end,
+    AuraSpeed = function(v) setAuraSpeed(tonumber(v) or AURA_MIN_SPEED) end,
+    AuraRange = function(v) setAuraRange(tonumber(v) or AURA_MIN_RANGE) end,
+    AutoWeaveSpeed = function(v)
+        setAutoWeaveSpeed(tonumber(v) or AUTO_WEAVE_MIN_SPEED)
+    end,
+    HitboxSize = function(v) setHitboxSize(tonumber(v) or HITBOX_MIN_SIZE) end,
+    HitboxTransparency = function(v)
+        setHitboxTransparency(tonumber(v) or HITBOX_MIN_TRANSPARENCY)
+    end,
+    MultiCount = function(v) setMultiCount(tonumber(v) or MULTI_MIN_COUNT) end,
+    GlideDistance = function(v)
+        if tonumber(v) then getgenv()._Z2nSetGlideDistance(tonumber(v)) end
+    end,
+    LoopSpeed = function(v)
+        if tonumber(v) then getgenv()._Z2nSetLoopSpeed(tonumber(v)) end
+    end,
+    NoWeaveDelay = function(v) setNoWeaveDelay(getgenv()._Z2nBool(v)) end,
+    NoStompDelay = function(v) setNoStompDelay(getgenv()._Z2nBool(v)) end,
+    AntiWeaveStun = function(v) setAntiWeaveStun(getgenv()._Z2nBool(v)) end,
+    AutoWeave = function(v) setAutoWeave(getgenv()._Z2nBool(v)) end,
+    UnbreakableWeave = function(v) setUnbreakableWeave(getgenv()._Z2nBool(v)) end,
+    KillAura = function(v) setKillAura(getgenv()._Z2nBool(v)) end,
+    MultiPunch = function(v) setMultiPunch(getgenv()._Z2nBool(v)) end,
+    VisualESP = function(v) setVisualESP(getgenv()._Z2nBool(v)) end,
+    HitboxEnabled = function(v) setHitboxEnabled(getgenv()._Z2nBool(v)) end,
+    Smartbox = function(v)
+        getgenv()._Z2nSetExtra("Smartbox", getgenv()._Z2nBool(v), "SMART HITBOX",
+            getgenv()._Z2nExtraButtons.Smartbox)
+    end,
+    AutoConnect = function(v)
+        getgenv()._Z2nSetExtra("AutoConnect", getgenv()._Z2nBool(v), "AUTO CONNECT",
+            getgenv()._Z2nExtraButtons.AutoConnect)
+    end,
+    NoAttackDelay = function(v)
+        getgenv()._Z2nSetExtra("NoAttackDelay", getgenv()._Z2nBool(v),
+            "NO ATTACK DELAY", getgenv()._Z2nExtraButtons.NoAttackDelay)
+    end,
+    WeaveGlide = function(v)
+        getgenv()._Z2nSetExtra("WeaveGlide", getgenv()._Z2nBool(v), "WEAVE GLIDE",
+            getgenv()._Z2nExtraButtons.WeaveGlide)
+    end,
+    Headless = function(v)
+        getgenv()._Z2nSetExtra("Headless", getgenv()._Z2nBool(v), "HEADLESS",
+            getgenv()._Z2nExtraButtons.Headless)
+    end,
+    RemoveHeadAccessories = function(v)
+        getgenv()._Z2nSetExtra("RemoveHeadAccessories", getgenv()._Z2nBool(v),
+            "REMOVE HEAD ACCESSORIES", getgenv()._Z2nExtraButtons.RemoveHeadAccessories)
+    end,
+    MenuColor = function(v)
+        if tostring(v) == "Premium" then
+            if getgenv()._Z2nSetPremiumUI then getgenv()._Z2nSetPremiumUI(true) end
+        else
+            if getgenv().Z2nPremium and getgenv()._Z2nSetPremiumUI then
+                getgenv()._Z2nSetPremiumUI(false)
+            end
+            if getgenv().ApplyZ2nColor then getgenv().ApplyZ2nColor(v) end
+        end
+    end,
+    PremiumUI = function(v)
+        if getgenv()._Z2nSetPremiumUI then
+            getgenv()._Z2nSetPremiumUI(getgenv()._Z2nBool(v))
+        end
+    end,
+}
+
+getgenv()._Z2nExportConfig = function()
+    local lines = { "# Z2n " .. getgenv()._Z2nVersion }
+    for _, key in ipairs(getgenv()._Z2nConfigOrder) do
+        local value
+        if key == "MenuColor" then
+            value = (getgenv().Z2nPremium and getgenv()._Z2nPrePremiumColor) or menuColor
+        elseif key == "PremiumUI" then
+            value = tostring(getgenv().Z2nPremium == true)
+        else
+            value = tostring(getgenv()[key])
+        end
+        table.insert(lines, key .. "=" .. value)
+    end
+    return table.concat(lines, "\n")
+end
+
+getgenv()._Z2nImportConfig = function(text)
+    if type(text) ~= "string" then return false, 0 end
+    local applied = 0
+    for line in text:gmatch("[^\r\n]+") do
+        local trimmed = line:match("^%s*(.-)%s*$")
+        if trimmed ~= "" and trimmed:sub(1, 1) ~= "#" then
+            local key, value = trimmed:match("^([%w_]+)%s*=%s*(.-)$")
+            if key and value then
+                value = value:match("^%s*(.-)%s*$")
+                local setter = getgenv()._Z2nConfigSetters[key]
+                if setter and pcall(setter, value) then applied = applied + 1 end
+            end
+        end
+    end
+    pcall(function() if refreshButtonStates then refreshButtonStates() end end)
+    return true, applied
+end
+
+-- Saved setup lives in getgenv(), so it survives re-executing this script in
+-- the same Roblox session. It is deliberately not cleared on unload/reload.
+getgenv()._Z2nSaveConfig = function()
+    getgenv()._Z2nSavedConfig = getgenv()._Z2nExportConfig()
+    getgenv()._Z2nSetTextCached(getgenv()._Z2nConfigStatus, "SAVED: CURRENT SETUP")
+    return true
+end
+
+getgenv()._Z2nLoadSavedConfig = function(auto)
+    local data = getgenv()._Z2nSavedConfig
+    if type(data) ~= "string" or data == "" then
+        getgenv()._Z2nSetTextCached(getgenv()._Z2nConfigStatus, "SAVED: NONE")
+        return false, 0
+    end
+    local ok, count = getgenv()._Z2nImportConfig(data)
+    getgenv()._Z2nSetTextCached(getgenv()._Z2nConfigStatus,
+        ok and ((auto and "AUTO-LOADED " or "LOADED ") .. tostring(count or 0) .. " VALUES")
+            or "LOAD FAILED")
+    return ok, count or 0
+end
+
+getgenv()._Z2nClearSavedConfig = function()
+    getgenv()._Z2nSavedConfig = nil
+    getgenv()._Z2nSetTextCached(getgenv()._Z2nConfigStatus, "SAVED: CLEARED")
+    return true
+end
+
+getgenv()._Z2nKeybindActions = {
+    Menu = function()
+        if gui then gui.Enabled = not gui.Enabled end
+    end,
+    Panic = function() getgenv()._Z2nPanic() end,
+    KillAura = function() setKillAura(not killAura) end,
+    AutoWeave = function() setAutoWeave(not autoWeave) end,
+    MultiHit = function() setMultiPunch(not multiPunch) end,
+    Hitbox = function() setHitboxEnabled(not hitboxEnabled) end,
+    NoAttackDelay = function()
+        getgenv()._Z2nConfigSetters.NoAttackDelay(tostring(getgenv().NoAttackDelay ~= true))
+    end,
+    Premium = function()
+        if getgenv()._Z2nSetPremiumUI then
+            getgenv()._Z2nSetPremiumUI(not (getgenv().Z2nPremium == true))
+        end
+    end,
+}
+
+-- STYLE CHANGER: use the game's own Equip remote for the real class and hold
+-- the Style attribute locally so locked styles still animate on your rig.
+-- The server still decides damage/ownership; this never claims otherwise.
+local function updateStyleStatus()
+    if not styleStatusLabel or not styleStatusLabel.Parent then return end
+    local saved = "?"
+    pcall(function() saved = DataController:Get("Class") or "?" end)
+    styleStatusLabel.Text = wantedStyle
+        and ("LOCAL: " .. wantedStyle .. " | SAVED: " .. saved)
+        or ("SAVED: " .. saved)
+end
+
+local function setStyle(name)
+    if type(name) ~= "string" or type(Classes[name]) ~= "table" then return false end
+
+    wantedStyle = name
+    getgenv().Z2nStyle = name
+    getgenv().Z2nStyleOverrideActive = true
+
+    pcall(function()
+        local character = CharacterController.Character
+        if character then character:SetAttribute("Style", name) end
+    end)
+    pcall(function() InventoryService.Equip:Fire("Style", name) end)
+    pcall(setPunch, punchSpeed)
+
+    updateStyleStatus()
+    if refreshButtonStates then refreshButtonStates() end
+    return true
+end
+
+local function clearStyleOverride()
+    wantedStyle = nil
+    getgenv().Z2nStyle = nil
+    getgenv().Z2nStyleOverrideActive = false
+
+    local saved = "Amateur"
+    pcall(function() saved = DataController:Get("Class") or "Amateur" end)
+    pcall(function()
+        local character = CharacterController.Character
+        if character then character:SetAttribute("Style", saved) end
+    end)
+    pcall(function() InventoryService.Equip:Fire("Style", saved) end)
+    pcall(setPunch, punchSpeed)
+
+    updateStyleStatus()
+    if refreshButtonStates then refreshButtonStates() end
+end
+
+getgenv().SetZ2nStyle = setStyle
+getgenv().GetZ2nStyle = function() return wantedStyle or currentStyle() end
+getgenv().GetZ2nSavedStyle = function()
+    local saved
+    pcall(function() saved = DataController:Get("Class") end)
+    return saved
+end
+getgenv().ClearZ2nStyleOverride = clearStyleOverride
+
+local function ensureAuraFighting()
+    if not killAura then return end
+
+    local character = CharacterController.Character
+    local humanoid = CharacterController.Humanoid
+    if not character or not humanoid then return end
+
+    -- Keep the fists-down stance override active even if a game script replaces it.
+    if getgenv()._AuraFistsDown and CharacterController.FistsUp ~= getgenv()._AuraFistsDown then
+        CharacterController.FistsUp = getgenv()._AuraFistsDown
+    end
+
+    -- Stop the game from re-equipping/unequipping the tool behind our back.
+    AttackState.Active.ReequipFists = false
+
+    -- Equip the real tool and let the game set Fighting itself.
+    -- The fists-down stance hides the animation locally.
+    local fight = Players.LocalPlayer.Backpack:FindFirstChild("Fight") or character:FindFirstChild("Fight")
+    if fight and fight.Parent ~= character then
+        pcall(function() humanoid:EquipTool(fight) end)
+        getgenv()._AuraArmedAt = os.clock()
+    end
+end
+
+local function fireKillAura()
+    if not killAura then return end
+    if os.clock() - (getgenv()._AuraArmedAt or 0) < 0.05 then return end
+
+    local root = CharacterController.Root
+    local character = CharacterController.Character
+    if not root or not character or not CharacterController:IsAlive() then return end
+
+    -- The server only accepts hits while the real Fight tool is equipped.
+    -- The fists-up stance is hidden by the FistsUp override.
+    local humanoid = CharacterController.Humanoid
+    local fight = Players.LocalPlayer.Backpack:FindFirstChild("Fight") or character:FindFirstChild("Fight")
+    local justEquipped = false
+
+    if fight and humanoid and fight.Parent ~= character then
+        justEquipped = true
+        pcall(function() humanoid:EquipTool(fight) end)
+    end
+
+    -- Give the server a moment to register the equipped tool.
+    if justEquipped then
+        getgenv()._AuraArmedAt = os.clock()
+        return
+    end
+
+    local range = getgenv().AuraRange or auraRange
+    local targets = {}
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= Players.LocalPlayer then
+            local targetCharacter = player.Character
+            local humanoid = targetCharacter and targetCharacter:FindFirstChildOfClass("Humanoid")
+            local targetRoot = targetCharacter and targetCharacter:FindFirstChild("HumanoidRootPart")
+
+            if humanoid and targetRoot and humanoid.Health > 0 then
+                local distance = (targetRoot.Position - root.Position).Magnitude
+                if distance <= range then
+                    table.insert(targets, { Character = targetCharacter, Humanoid = humanoid, Root = targetRoot, Distance = distance })
+                end
+            end
+        end
+    end
+
+    if #targets == 0 then return end
+    table.sort(targets, function(a, b) return a.Distance < b.Distance end)
+
+    local target = targets[1]
+
+    -- A weaving target is inside the server's dodge opening. Firing now wastes
+    -- the swing and feeds their counter. Remember the punch, hide the white
+    -- highlight, and let the retry send it when the opening closes.
+    if antiWeaveStun and target.Character:GetAttribute("WeaveFrames") == true then
+        pcall(function()
+            local lead = target.Root.Velocity * (getgenv().AuraLead or 0.12)
+            queueAntiWeaveRetry(target.Character, target.Root, target.Root.Position + lead)
+            stripWeaveVisual(target.Character)
+        end)
+        return
+    end
+
+    local sliderSpeed = math.clamp(
+        math.floor((getgenv().AuraSpeed or auraSpeed) + 0.5),
+        AURA_MIN_SPEED,
+        AURA_MAX_SPEED
+    )
+    local punchesPerSecond = auraPunchesPerSecond(sliderSpeed)
+    local now = os.clock()
+
+    -- KILL AURA is always one punch per tick. MULTI-PUNCH is manual-only.
+    -- The server accepts at most 5 swings per second.
+    local BURST = 1
+    if now - auraLastSwing < BURST / punchesPerSecond then return end
+    auraLastSwing = now
+
+    -- Every swing is a real normal punch. Heavy is only a finisher once the
+    -- target is already low, so you get rapid punches instead of only heavies.
+    -- No Slam is ever fired.
+    local attackType = "Attack"
+    if target.Humanoid.Health <= 20 then
+        attackType = "Heavy"
+    end
+
+    -- Report the real HRP now that the hitbox uses the enlarged root.
+    local hitPart = target.Root
+    local velocity = target.Root.Velocity
+    local hitPoint = hitPart.Position
+    if velocity then
+        hitPoint = hitPoint + velocity * (getgenv().AuraLead or 0.12)
+    end
+
+    -- Finish low targets instead of leaving them stuck on 1 HP when one of
+    -- the rapid swings gets swallowed by the server cap.
+    local needsFinisher = target.Humanoid.Health <= 15
+        and now - auraLastFinisher > 0.4
+    if needsFinisher then auraLastFinisher = now end
+
+    for i = 1, BURST do
+        if not killAura then break end
+        if not target.Root or not target.Root.Parent then break end
+        if target.Humanoid.Health <= 0 then break end
+        if not hitPart or not hitPart.Parent then break end
+
+        AttackState.Active.Seq += 1
+        local sequence = AttackState.Active.Seq
+
+        -- Fire both remotes back-to-back so the hit lands in the same tick.
+        -- The old 85ms HitReport delay made the aura feel slow.
+        pcall(function()
+            CombatService.Swing:Fire(sequence, attackType, "RightHand")
+        end)
+        pcall(function()
+            CombatService.HitReport:Fire(sequence, hitPart, hitPoint)
+        end)
+    end
+
+    if needsFinisher then
+        task.delay(0.18, function()
+            if not killAura then return end
+            if not target.Humanoid or target.Humanoid.Health <= 0 then return end
+            if not target.Humanoid.Parent then return end
+            if not hitPart or not hitPart.Parent then return end
+
+            -- Always a normal Attack here: Heavy has a 5s server cooldown and
+            -- can be the swing that gets rejected.
+            AttackState.Active.Seq += 1
+            local sequence = AttackState.Active.Seq
+            pcall(function()
+                CombatService.Swing:Fire(sequence, "Attack", "RightHand")
+            end)
+            pcall(function()
+                CombatService.HitReport:Fire(sequence, hitPart, hitPoint)
+            end)
+        end)
+    end
+end
+
+-- Extra automation uses the game's own attack functions so the normal swing,
+-- hit window, and remote ownership path are preserved.
+getgenv()._Z2nEnsureFightEquipped = function()
+    local character = CharacterController.Character
+    local humanoid = CharacterController.Humanoid
+    if not character or not humanoid then return false end
+
+    local fight = Players.LocalPlayer.Backpack:FindFirstChild("Fight")
+        or character:FindFirstChild("Fight")
+    if fight and fight.Parent ~= character then
+        pcall(function() humanoid:EquipTool(fight) end)
+        getgenv()._AuraArmedAt = os.clock()
+    end
+    AttackState.Active.ReequipFists = false
+    return true
+end
+
+getgenv()._Z2nFireAutoConnect = function()
+    if not getgenv().AutoConnect then return end
+    if not getgenv()._Z2nEnsureFightEquipped() then return end
+
+    local target = getgenv()._Z2nNearestTarget(getgenv().AuraRange or auraRange, false)
+    if not target then return end
+
+    local now = os.clock()
+    local speed = math.clamp(getgenv().PunchSpeed or 1, MIN_SPEED, MAX_SPEED)
+    if now - (getgenv()._Z2nAutoConnectAt or 0) < 1 / speed then return end
+    getgenv()._Z2nAutoConnectAt = now
+
+    pcall(function()
+        local root = CharacterController.Root
+        if root then root.CFrame = CFrame.new(root.Position, target.Root.Position) end
+    end)
+    pcall(function() Attacks.M1() end)
+end
+
+getgenv()._Z2nApplyLoopSpeed = function()
+    local amount = getgenv().LoopSpeed or 0
+    if amount == 0 then return end
+    local humanoid = CharacterController.Humanoid
+    if not humanoid then return end
+    local base = CharacterController:Get("WalkSpeed") or 10
+    pcall(function() humanoid.WalkSpeed = base + amount end)
+end
+
+getgenv()._Z2nApplyExtraAnimationSpeeds = function()
+    local active = AttackState.Active
+
+    -- Weave animations always play at the game's normal speed. Only Heavy and
+    -- Slam have their own speed sliders.
+    for kind, key in pairs({ Heavy = "HeavySpeed", Slam = "SlamSpeed" }) do
+        if active.CurrentKind == kind then
+            local speed = math.clamp(getgenv()[key] or MIN_SPEED, MIN_SPEED, MAX_SPEED)
+            local track = active.CurrentAction
+            if track and track.IsPlaying and track.Speed ~= speed then
+                pcall(function() track:AdjustSpeed(speed) end)
+            end
+        end
+    end
+end
+
+-- One loop. Always reads the globals so no old copy can fight over a stale local.
+local connection = RunService.RenderStepped:Connect(function()
+    pcall(function()
+        -- Hold the selected style's animations locally even if the game or
+        -- server pushes the saved class back onto the character.
+        if wantedStyle then
+            local character = CharacterController.Character
+            if character and character:GetAttribute("Style") ~= wantedStyle then
+                character:SetAttribute("Style", wantedStyle)
+            end
+        end
+
+        local p = getgenv().PunchSpeed or punchSpeed
+        local s = getgenv().StompSpeed or stompSpeed
+
+        local cfg = Classes[currentStyle()]
+        if cfg and type(cfg.Speed) == "number" and cfg.Speed ~= p then
+            cfg.Speed = p
+        end
+
+        local active = AttackState.Active
+
+        local m1 = active.CurrentM1
+        if m1 and m1.IsPlaying and m1.Speed ~= p then
+            m1:AdjustSpeed(p)
+        end
+
+        local stompTrack = active.CurrentAction
+        if active.CurrentKind == "Stomp" and stompTrack and stompTrack.IsPlaying and stompTrack.Speed ~= s then
+            stompTrack:AdjustSpeed(s)
+        end
+
+        if getgenv().HeavySpeed ~= nil or getgenv().SlamSpeed ~= nil then
+            pcall(function() getgenv()._Z2nApplyExtraAnimationSpeeds() end)
+        end
+
+        if getgenv().NoWeaveDelay then
+            for key in pairs(ORIGINAL_WEAVE_COOLDOWNS) do
+                CombatConfig.Cooldowns[key] = 0
+            end
+
+            local character = CharacterController.Character
+            if character and character:GetAttribute("WeaveStun") then
+                character:SetAttribute("WeaveStun", false)
+            end
+        end
+
+        if getgenv().NoStompDelay then
+            Attacks.Cooldowns.Stomp = 0
+            CombatConfig.Cooldowns.Stomp = 0
+        else
+            pcall(function() getgenv()._Z2nRestoreStompCooldown() end)
+        end
+
+        if getgenv().AntiWeaveStun == true then
+            pcall(serviceAntiWeaveRetries)
+        end
+
+        -- Auto Weave / Unbreakable Weave run on their own connection above.
+
+        if getgenv().KillAura == true then
+            pcall(ensureAuraFighting)
+            pcall(fireKillAura)
+        else
+            auraClock = os.clock()
+            auraLastSwing = 0
+            auraLastFinisher = 0
+        end
+
+        if getgenv().VisualESP == true then
+            pcall(maintainVisualESP)
+        end
+
+        if getgenv().HitboxEnabled == true then
+            pcall(maintainHitboxes)
+        end
+
+        if getgenv().LoopSpeed ~= 0 then
+            pcall(function() getgenv()._Z2nApplyLoopSpeed() end)
+        end
+
+        if getgenv().AutoConnect == true then
+            pcall(function() getgenv()._Z2nFireAutoConnect() end)
+        end
+
+        if getgenv().Smartbox == true then
+            if tick() >= (getgenv()._Z2nNextSmartboxAt or 0) then
+                getgenv()._Z2nNextSmartboxAt = tick() + 0.08
+                pcall(function() getgenv()._Z2nMaintainExtraBoxes() end)
+            end
+        else
+            local folder = workspace:FindFirstChild("Z2nSmartBoxes")
+            if folder then pcall(function() folder:Destroy() end) end
+        end
+
+        -- Last so this wins over the speed/stomp restores above.
+        if getgenv().NoAttackDelay == true then
+            pcall(function() getgenv()._Z2nZeroNoAttackCooldowns() end)
+            AttackState.Active.CanAttack = true
+        end
+
+    end)
+end)
+table.insert(getgenv()._SpeedConnections, connection)
+-- UI helpers.  Console layout: top tab strip, terminal rows, sharp edges.
+gui = Instance.new("ScreenGui")
+gui.Name = "SpeedPanelUI"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 9999
+gui.Parent = Players.LocalPlayer:WaitForChild("PlayerGui")
+
+shadow = Instance.new("Frame")
+shadow.Name = "PanelShadow"
+shadow.Size = UDim2.new(0, 380, 0, 600)
+shadow.Position = UDim2.new(0, 26, 0, 46)
+shadow.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+shadow.BackgroundTransparency = 0.7
+shadow.BorderSizePixel = 0
+shadow.ZIndex = 0
+shadow.Parent = gui
+
+panel = Instance.new("Frame")
+panel.Name = "Panel"
+panel.Size = UDim2.new(0, 380, 0, 600)
+panel.Position = UDim2.new(0, 18, 0, 36)
+panel.BackgroundColor3 = Color3.fromRGB(7, 9, 7)
+panel.BorderSizePixel = 0
+panel.ZIndex = 1
+panel.Parent = gui
+
+panelStroke = Instance.new("UIStroke")
+panelStroke.Color = Color3.fromRGB(170, 255, 90)
+panelStroke.Transparency = 0.42
+panelStroke.Thickness = 1
+panelStroke.Parent = panel
+
+-- Slim left rail gives the console a fixed anchor without moving any rows.
+getgenv()._Z2nRail = Instance.new("Frame")
+getgenv()._Z2nRail.Name = "Rail"
+getgenv()._Z2nRail.Size = UDim2.new(0, 4, 1, 0)
+getgenv()._Z2nRail.BackgroundColor3 = Color3.fromRGB(170, 255, 90)
+getgenv()._Z2nRail.BorderSizePixel = 0
+getgenv()._Z2nRail.ZIndex = 5
+getgenv()._Z2nRail.Parent = panel
+
+header = Instance.new("Frame")
+header.Name = "Header"
+header.Size = UDim2.new(1, 0, 0, 42)
+header.BackgroundColor3 = Color3.fromRGB(11, 15, 11)
+header.BorderSizePixel = 0
+header.ZIndex = 2
+header.Parent = panel
+
+headerRule = Instance.new("Frame")
+headerRule.Name = "HeaderRule"
+headerRule.Size = UDim2.new(1, 0, 0, 2)
+headerRule.Position = UDim2.new(0, 0, 1, -2)
+headerRule.BackgroundColor3 = Color3.fromRGB(170, 255, 90)
+headerRule.BorderSizePixel = 0
+headerRule.ZIndex = 4
+headerRule.Parent = header
+
+title = Instance.new("TextLabel")
+title.Name = "Title"
+title.Size = UDim2.new(0, 210, 0, 18)
+title.Position = UDim2.new(0, 14, 0, 5)
+title.BackgroundTransparency = 1
+title.Font = Enum.Font.Code
+title.TextSize = 15
+title.TextColor3 = Color3.fromRGB(238, 246, 226)
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Text = "Z2N // CONTROL"
+title.ZIndex = 4
+title.Parent = header
+
+subtitle = Instance.new("TextLabel")
+subtitle.Name = "Subtitle"
+subtitle.Size = UDim2.new(0, 250, 0, 12)
+subtitle.Position = UDim2.new(0, 14, 0, 24)
+subtitle.BackgroundTransparency = 1
+subtitle.Font = Enum.Font.Code
+subtitle.TextSize = 9
+subtitle.TextColor3 = Color3.fromRGB(126, 142, 112)
+subtitle.TextXAlignment = Enum.TextXAlignment.Left
+subtitle.Text = "TACTICAL CONSOLE / LOCAL ONLY"
+subtitle.ZIndex = 4
+subtitle.Parent = header
+
+getgenv()._Z2nVersionLabel = Instance.new("TextLabel")
+getgenv()._Z2nVersionLabel.Name = "Version"
+getgenv()._Z2nVersionLabel.Size = UDim2.new(0, 52, 0, 12)
+getgenv()._Z2nVersionLabel.Position = UDim2.new(1, -62, 0, 4)
+getgenv()._Z2nVersionLabel.BackgroundTransparency = 1
+getgenv()._Z2nVersionLabel.Font = Enum.Font.Code
+getgenv()._Z2nVersionLabel.TextSize = 8
+getgenv()._Z2nVersionLabel.TextColor3 = Color3.fromRGB(126, 142, 112)
+getgenv()._Z2nVersionLabel.TextXAlignment = Enum.TextXAlignment.Right
+getgenv()._Z2nVersionLabel.Text = getgenv()._Z2nVersion
+getgenv()._Z2nVersionLabel.ZIndex = 4
+getgenv()._Z2nVersionLabel.Parent = header
+
+getgenv()._Z2nPremiumBadge = Instance.new("TextLabel")
+getgenv()._Z2nPremiumBadge.Name = "PremiumBadge"
+getgenv()._Z2nPremiumBadge.Size = UDim2.new(0, 58, 0, 12)
+getgenv()._Z2nPremiumBadge.Position = UDim2.new(0, 286, 0, 5)
+getgenv()._Z2nPremiumBadge.BackgroundTransparency = 1
+getgenv()._Z2nPremiumBadge.Font = Enum.Font.GothamSemibold
+getgenv()._Z2nPremiumBadge.TextSize = 8
+getgenv()._Z2nPremiumBadge.TextColor3 = Color3.fromRGB(255, 198, 86)
+getgenv()._Z2nPremiumBadge.TextXAlignment = Enum.TextXAlignment.Left
+getgenv()._Z2nPremiumBadge.Text = "PREMIUM"
+getgenv()._Z2nPremiumBadge.Visible = false
+getgenv()._Z2nPremiumBadge.ZIndex = 4
+getgenv()._Z2nPremiumBadge.Parent = header
+
+getgenv()._Z2nStatusText = Instance.new("TextLabel")
+getgenv()._Z2nStatusText.Name = "StatusText"
+getgenv()._Z2nStatusText.Size = UDim2.new(0, 44, 0, 12)
+getgenv()._Z2nStatusText.Position = UDim2.new(1, -30, 0, 15)
+getgenv()._Z2nStatusText.BackgroundTransparency = 1
+getgenv()._Z2nStatusText.Font = Enum.Font.Code
+getgenv()._Z2nStatusText.TextSize = 8
+getgenv()._Z2nStatusText.TextColor3 = Color3.fromRGB(170, 255, 90)
+getgenv()._Z2nStatusText.TextXAlignment = Enum.TextXAlignment.Right
+getgenv()._Z2nStatusText.Text = "CLIENT"
+getgenv()._Z2nStatusText.ZIndex = 4
+getgenv()._Z2nStatusText.Parent = header
+
+statusDot = Instance.new("Frame")
+statusDot.Name = "StatusDot"
+statusDot.Size = UDim2.new(0, 6, 0, 6)
+statusDot.Position = UDim2.new(1, -14, 0, 18)
+statusDot.AnchorPoint = Vector2.new(0.5, 0.5)
+statusDot.BackgroundColor3 = Color3.fromRGB(170, 255, 90)
+statusDot.BorderSizePixel = 0
+statusDot.ZIndex = 4
+statusDot.Parent = header
+getgenv()._SpeedStatusDot = statusDot
+
+tabbar = Instance.new("Frame")
+tabbar.Name = "TabBar"
+tabbar.Size = UDim2.new(1, 0, 0, 26)
+tabbar.Position = UDim2.new(0, 0, 0, 42)
+tabbar.BackgroundColor3 = Color3.fromRGB(9, 12, 9)
+tabbar.BorderSizePixel = 0
+tabbar.ZIndex = 2
+tabbar.Parent = panel
+
+tabbarRule = Instance.new("Frame")
+tabbarRule.Name = "TabBarRule"
+tabbarRule.Size = UDim2.new(1, 0, 0, 1)
+tabbarRule.Position = UDim2.new(0, 0, 1, -1)
+tabbarRule.BackgroundColor3 = Color3.fromRGB(34, 45, 28)
+tabbarRule.BorderSizePixel = 0
+tabbarRule.ZIndex = 3
+tabbarRule.Parent = tabbar
+
+draggingPanel = false
+dragStart = Vector2.new(0, 0)
+panelStart = UDim2.new(0, 0, 0, 0)
+
+header.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        draggingPanel = true
+        dragStart = Vector2.new(input.Position.X, input.Position.Y)
+        panelStart = panel.Position
+        shadow.Position = UDim2.new(0, panelStart.X.Offset + 8, 0, panelStart.Y.Offset + 10)
+    end
+end)
+header.InputChanged:Connect(function(input)
+    if draggingPanel and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local x = panelStart.X.Offset + (input.Position.X - dragStart.X)
+        local y = panelStart.Y.Offset + (input.Position.Y - dragStart.Y)
+        panel.Position = UDim2.new(0, x, 0, y)
+        shadow.Position = UDim2.new(0, x + 8, 0, y + 10)
+    end
+end)
+header.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        draggingPanel = false
+    end
+end)
+
+TAB_WIDTH = 68
+
+activeTabName = "Combat"
+showTab = nil
+menuAccentObjects = {}
+menuStrokeObjects = { panelStroke }
+menuSectionObjects = {}
+menuBackgroundObjects = { headerRule }
+menuButtonRecords = {}
+tabMarks = {}
+
+MENU_COLORS = {
+    Blue   = { panel = Color3.fromRGB(10, 13, 20),  header = Color3.fromRGB(17, 23, 38),  tabbar = Color3.fromRGB(13, 17, 27),  section = Color3.fromRGB(14, 19, 30),  stroke = Color3.fromRGB(96, 140, 255) },
+    Red    = { panel = Color3.fromRGB(21, 10, 14),  header = Color3.fromRGB(32, 16, 21),  tabbar = Color3.fromRGB(25, 12, 16),  section = Color3.fromRGB(28, 14, 19),  stroke = Color3.fromRGB(255, 96, 110) },
+    Green  = { panel = Color3.fromRGB(9, 19, 14),   header = Color3.fromRGB(15, 29, 21),  tabbar = Color3.fromRGB(11, 24, 17),  section = Color3.fromRGB(13, 26, 19),  stroke = Color3.fromRGB(96, 255, 140) },
+    Purple = { panel = Color3.fromRGB(17, 11, 23),  header = Color3.fromRGB(26, 17, 35),  tabbar = Color3.fromRGB(21, 13, 28),  section = Color3.fromRGB(23, 15, 31),  stroke = Color3.fromRGB(180, 96, 255) },
+    Orange = { panel = Color3.fromRGB(21, 15, 9),   header = Color3.fromRGB(32, 23, 14),  tabbar = Color3.fromRGB(25, 17, 10),  section = Color3.fromRGB(28, 20, 13),  stroke = Color3.fromRGB(255, 170, 96) },
+    White  = { panel = Color3.fromRGB(15, 15, 19),  header = Color3.fromRGB(23, 23, 29),  tabbar = Color3.fromRGB(18, 18, 23),  section = Color3.fromRGB(20, 20, 26),  stroke = Color3.fromRGB(230, 230, 240) },
+    Cyan   = { panel = Color3.fromRGB(8, 17, 21),   header = Color3.fromRGB(12, 27, 33),  tabbar = Color3.fromRGB(9, 22, 27),   section = Color3.fromRGB(11, 24, 30),  stroke = Color3.fromRGB(80, 220, 240) },
+    Pink   = { panel = Color3.fromRGB(21, 10, 18),  header = Color3.fromRGB(32, 16, 27),  tabbar = Color3.fromRGB(25, 12, 21),  section = Color3.fromRGB(28, 14, 24),  stroke = Color3.fromRGB(255, 130, 180) },
+    Yellow = { panel = Color3.fromRGB(20, 18, 8),   header = Color3.fromRGB(30, 27, 12),  tabbar = Color3.fromRGB(23, 21, 10),  section = Color3.fromRGB(27, 24, 13),  stroke = Color3.fromRGB(255, 220, 80) },
+    Lime   = { panel = Color3.fromRGB(7, 9, 7),     header = Color3.fromRGB(11, 15, 11),  tabbar = Color3.fromRGB(9, 12, 9),    section = Color3.fromRGB(12, 17, 12),  stroke = Color3.fromRGB(170, 255, 90) },
+    Premium = { panel = Color3.fromRGB(10, 10, 13), header = Color3.fromRGB(19, 18, 22), tabbar = Color3.fromRGB(13, 13, 17), section = Color3.fromRGB(21, 20, 25), stroke = Color3.fromRGB(255, 198, 86) },
+    Teal   = { panel = Color3.fromRGB(8, 19, 19),   header = Color3.fromRGB(12, 29, 29),  tabbar = Color3.fromRGB(9, 24, 24),   section = Color3.fromRGB(11, 27, 27),  stroke = Color3.fromRGB(60, 210, 190) },
+    Gray   = { panel = Color3.fromRGB(16, 16, 18),  header = Color3.fromRGB(24, 24, 27),  tabbar = Color3.fromRGB(19, 19, 22),  section = Color3.fromRGB(21, 21, 25),  stroke = Color3.fromRGB(190, 200, 220) },
+}
+
+-- Text writes are cached so heartbeat-driven labels do not repaint Roblox UI
+-- when their value has not changed.
+getgenv()._Z2nTextCache = {}
+getgenv()._Z2nSetTextCached = function(label, text)
+    if not label or label.Text == text then return end
+    if getgenv()._Z2nTextCache[label] == text then return end
+    getgenv()._Z2nTextCache[label] = text
+    label.Text = text
+end
+
+-- Buttons that are ON use the current menu accent. Registering an isActive
+-- function here lets every setter and every color change repaint them together.
+refreshButtonStates = function()
+    local preset = MENU_COLORS[menuColor] or MENU_COLORS.Blue
+    local inactive = Color3.fromRGB(16, 20, 15)
+
+    for button, isActive in pairs(menuButtonRecords) do
+        if button and button.Parent then
+            local active = isActive() == true
+            button.BackgroundColor3 = active and preset.stroke or inactive
+            button.TextColor3 = active and Color3.fromRGB(6, 10, 6) or Color3.fromRGB(226, 236, 216)
+
+            local stroke = button:FindFirstChild("ButtonStroke")
+            if stroke then
+                stroke.Color = active and preset.stroke
+                    or preset.stroke:Lerp(Color3.fromRGB(16, 20, 15), 0.76)
+                stroke.Transparency = active and 0 or 0.45
+            end
+        end
+    end
+
+    local statusDot = getgenv()._SpeedStatusDot
+    if statusDot and statusDot.Parent then
+        local active = killAura or multiPunch or getgenv().AutoConnect == true
+            or getgenv().AutoWeave == true or getgenv().UnbreakableWeave == true
+        statusDot.BackgroundColor3 = active and preset.stroke
+            or Color3.fromRGB(88, 96, 80)
+    end
+
+    local folder = workspace:FindFirstChild("Z2nHitboxes")
+    if folder then
+        for _, obj in ipairs(folder:GetDescendants()) do
+            if obj:IsA("BoxHandleAdornment") and obj.Name == "Z2nHitboxEdge" then
+                obj.Color3 = preset.stroke
+            end
+        end
+    end
+
+    local smartFolder = workspace:FindFirstChild("Z2nSmartBoxes")
+    if smartFolder then
+        for _, obj in ipairs(smartFolder:GetDescendants()) do
+            if obj:IsA("BoxHandleAdornment") and obj.Name == "Z2nSmartBoxEdge" then
+                obj.Color3 = preset.stroke
+            end
+        end
+    end
+end
+
+function applyMenuColor(name)
+    local preset = MENU_COLORS[name] or MENU_COLORS.Blue
+    menuColor = MENU_COLORS[name] and name or "Blue"
+    getgenv().MenuColor = menuColor
+    getgenv()._Z2nAccentColor = preset.stroke
+
+    panel.BackgroundColor3 = preset.panel
+    header.BackgroundColor3 = preset.header
+    tabbar.BackgroundColor3 = preset.tabbar
+
+    local rail = getgenv()._Z2nRail
+    if rail and rail.Parent then rail.BackgroundColor3 = preset.stroke end
+    local statusText = getgenv()._Z2nStatusText
+    if statusText and statusText.Parent then statusText.TextColor3 = preset.stroke end
+    local versionLabel = getgenv()._Z2nVersionLabel
+    if versionLabel and versionLabel.Parent then versionLabel.TextColor3 = preset.stroke end
+
+    for _, obj in ipairs(menuSectionObjects) do
+        if obj and obj.Parent then obj.BackgroundColor3 = preset.section end
+    end
+    for _, obj in ipairs(menuStrokeObjects) do
+        if obj and obj.Parent then obj.Color = preset.stroke end
+    end
+    for _, obj in ipairs(menuBackgroundObjects) do
+        if obj and obj.Parent then obj.BackgroundColor3 = preset.stroke end
+    end
+    for _, gradient in ipairs(menuAccentObjects) do
+        gradient.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, preset.stroke),
+            ColorSequenceKeypoint.new(1, preset.stroke),
+        })
+    end
+
+    local label = getgenv()._MenuColorLabel
+    if label and label.Parent then
+        label.Text = "CURRENT: " .. menuColor:upper()
+        label.TextColor3 = preset.stroke
+    end
+    local styleLabel = getgenv()._Z2nStyleLabel
+    if styleLabel and styleLabel.Parent then
+        styleLabel.TextColor3 = preset.stroke
+    end
+    if activeTabName and showTab then showTab(activeTabName) end
+    refreshButtonStates()
+end
+getgenv().ApplyZ2nColor = applyMenuColor
+
+function makeScrollTab(name, visible)
+    local f = Instance.new("ScrollingFrame")
+    f.Name = name
+    f.Size = UDim2.new(1, 0, 1, -68)
+    f.Position = UDim2.new(0, 0, 0, 68)
+    f.CanvasSize = UDim2.new(1, 0, 0, 560)
+    f.ScrollBarThickness = 4
+    f.ScrollingEnabled = true
+    f.VerticalScrollBarInset = Enum.ScrollBarInset.ScrollBar
+    f.BackgroundTransparency = 1
+    f.Visible = visible ~= false
+    f.ZIndex = 1
+    f.Parent = panel
+    return f
+end
+
+combatTab = makeScrollTab("CombatTab", true)
+visualsTab = makeScrollTab("VisualsTab", false)
+styleTab = makeScrollTab("StyleTab", false)
+settingsTab = makeScrollTab("SettingsTab", false)
+getgenv()._Z2nAvatarTab = makeScrollTab("AvatarTab", false)
+
+-- Each tab's canvas matches its content, so nothing is cut off by default.
+combatTab.CanvasSize = UDim2.new(1, 0, 0, 880)
+visualsTab.CanvasSize = UDim2.new(1, 0, 0, 160)
+settingsTab.CanvasSize = UDim2.new(1, 0, 0, 540)
+getgenv()._Z2nAvatarTab.CanvasSize = UDim2.new(1, 0, 0, 150)
+
+combatTabButton, visualsTabButton, styleTabButton, settingsTabButton = nil, nil, nil, nil
+getgenv()._Z2nAvatarTabButton = nil
+
+function makeLabel(parent, name, text, x, y, width, color, align)
+    local label = Instance.new("TextLabel")
+    label.Name = name
+    label.Size = UDim2.new(0, width, 0, 16)
+    label.Position = UDim2.new(0, x, 0, y)
+    label.BackgroundTransparency = 1
+    label.Font = Enum.Font.Code
+    label.TextSize = 9
+    label.TextColor3 = color or Color3.fromRGB(210, 220, 200)
+    label.TextXAlignment = align or Enum.TextXAlignment.Left
+    label.Text = text
+    label.ZIndex = 3
+    label.Parent = parent
+    return label
+end
+
+function makeSection(parent, name, y, height, code, heading)
+    local section = Instance.new("Frame")
+    section.Name = name
+    section.Size = UDim2.new(0, 356, 0, height)
+    section.Position = UDim2.new(0, 12, 0, y)
+    section.BackgroundColor3 = (MENU_COLORS[menuColor] or MENU_COLORS.Blue).section
+    section.BorderSizePixel = 0
+    section.ZIndex = 1
+    section.Parent = parent
+    section:SetAttribute("Z2nSection", true)
+    table.insert(menuSectionObjects, section)
+
+    local border = Instance.new("UIStroke")
+    border.Color = (MENU_COLORS[menuColor] or MENU_COLORS.Blue).stroke
+    border.Transparency = 0.78
+    border.Thickness = 1
+    border.Parent = section
+    table.insert(menuStrokeObjects, border)
+
+    local tick = Instance.new("Frame")
+    tick.Name = "Tick"
+    tick.Size = UDim2.new(0, 2, 0, height)
+    tick.BackgroundColor3 = (MENU_COLORS[menuColor] or MENU_COLORS.Blue).stroke
+    tick.BorderSizePixel = 0
+    tick.ZIndex = 2
+    tick.Parent = section
+    table.insert(menuBackgroundObjects, tick)
+
+    makeLabel(section, "Code", code, 8, 7, 22, (MENU_COLORS[menuColor] or MENU_COLORS.Blue).stroke)
+    makeLabel(section, "Heading", heading, 32, 6, 300, Color3.fromRGB(230, 238, 218)).TextSize = 10
+
+    local rule = Instance.new("Frame")
+    rule.Name = "Rule"
+    rule.Size = UDim2.new(0, 340, 0, 1)
+    rule.Position = UDim2.new(0, 8, 0, 23)
+    rule.BackgroundColor3 = Color3.fromRGB(35, 46, 30)
+    rule.BorderSizePixel = 0
+    rule.ZIndex = 2
+    rule.Parent = section
+
+    local collapse = Instance.new("TextButton")
+    collapse.Name = "Collapse"
+    collapse.Size = UDim2.new(0, 18, 0, 16)
+    collapse.Position = UDim2.new(1, -22, 0, 4)
+    collapse.BackgroundColor3 = Color3.fromRGB(12, 18, 12)
+    collapse.TextColor3 = (MENU_COLORS[menuColor] or MENU_COLORS.Blue).stroke
+    collapse.Font = Enum.Font.Code
+    collapse.TextSize = 9
+    collapse.Text = "-"
+    collapse.AutoButtonColor = false
+    collapse.BorderSizePixel = 0
+    collapse.ZIndex = 3
+    collapse.Parent = section
+    collapse.Activated:Connect(function()
+        if getgenv()._Z2nToggleSectionCollapse then
+            getgenv()._Z2nToggleSectionCollapse(parent, name)
+        end
+    end)
+
+    return section
+end
+
+function makeButton(parent, name, text, x, y, width, callback, height)
+    local button = Instance.new("TextButton")
+    button.Name = name
+    button.Size = UDim2.new(0, width, 0, height or 20)
+    button.Position = UDim2.new(0, x, 0, y)
+    button.BackgroundColor3 = Color3.fromRGB(16, 20, 15)
+    button.TextColor3 = Color3.fromRGB(226, 236, 216)
+    button.Font = Enum.Font.Code
+    button.TextSize = 9
+    button.Text = text
+    button.AutoButtonColor = false
+    button.BorderSizePixel = 0
+    button.ZIndex = 3
+    button.Parent = parent
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Name = "ButtonStroke"
+    stroke.Color = (MENU_COLORS[menuColor] or MENU_COLORS.Blue).stroke
+    stroke.Transparency = 0.45
+    stroke.Thickness = 1
+    stroke.Parent = button
+    table.insert(menuStrokeObjects, stroke)
+
+    button.Activated:Connect(callback)
+    return button
+end
+
+-- Shared by Combat and Avatar rows; defined before Combat is built.
+getgenv()._Z2nMakeExtraToggle = function(parent, name, label, key, x, y, width)
+    local button
+    button = makeButton(parent, name, label .. ": OFF", x, y, width, function()
+        getgenv()._Z2nToggleExtra(key, label, button)
+    end)
+    menuButtonRecords[button] = function() return getgenv()[key] == true end
+    getgenv()._Z2nExtraButtons[key] = button
+    getgenv()._Z2nExtraLabels[key] = label
+    return button
+end
+
+-- Sections are frames, while their rows are siblings. Collapsing hides the
+-- sibling rows between this section header and the next one, then restores
+-- only the rows that were visible before.
+getgenv()._Z2nToggleSectionCollapse = function(parent, sectionName)
+    local section = parent and parent:FindFirstChild(sectionName)
+    if not section then return false end
+
+    local collapsed = section:GetAttribute("Z2nCollapsed") == true
+    local startY = section.Position.Y.Offset + 24
+    local endY = math.huge
+    local sectionY = section.Position.Y.Offset
+
+    for _, child in ipairs(parent:GetChildren()) do
+        if child ~= section and child:GetAttribute("Z2nSection") == true then
+            local y = child.Position.Y.Offset
+            if y > sectionY and y < endY then endY = y end
+        end
+    end
+
+    for _, child in ipairs(parent:GetChildren()) do
+        if child ~= section and child:IsA("GuiObject") then
+            local y = child.Position.Y.Offset
+            if y >= startY and y < endY then
+                if collapsed then
+                    if child:GetAttribute("Z2nWasVisible") == true then
+                        child.Visible = true
+                    end
+                    child:SetAttribute("Z2nWasVisible", nil)
+                else
+                    child:SetAttribute("Z2nWasVisible", child.Visible)
+                    child.Visible = false
+                end
+            end
+        end
+    end
+
+    section:SetAttribute("Z2nCollapsed", not collapsed)
+    local collapse = section:FindFirstChild("Collapse")
+    if collapse then collapse.Text = collapsed and "-" or "+" end
+    return not collapsed
+end
+
+function makeTabButton(name, text, x, getter)
+    local button = makeButton(tabbar, name, text, x, 4, TAB_WIDTH, function()
+        showTab(getter)
+    end, 18)
+    button.BackgroundTransparency = 1
+    button.TextSize = 8
+    local stroke = button:FindFirstChild("ButtonStroke")
+    if stroke then stroke.Transparency = 1 end
+
+    local mark = Instance.new("Frame")
+    mark.Name = "Mark"
+    mark.Size = UDim2.new(0, TAB_WIDTH, 0, 2)
+    mark.Position = UDim2.new(0, 0, 1, 0)
+    mark.BackgroundColor3 = Color3.fromRGB(32, 42, 28)
+    mark.BorderSizePixel = 0
+    mark.ZIndex = 4
+    mark.Parent = button
+    tabMarks[getter] = mark
+    table.insert(menuBackgroundObjects, mark)
+
+    return button
+end
+
+showTab = function(name)
+    activeTabName = name
+    combatTab.Visible = name == "Combat"
+    visualsTab.Visible = name == "Visuals"
+    styleTab.Visible = name == "Style"
+    settingsTab.Visible = name == "Settings"
+    getgenv()._Z2nAvatarTab.Visible = name == "Avatar"
+    combatTab.CanvasPosition = Vector2.new(0, 0)
+    visualsTab.CanvasPosition = Vector2.new(0, 0)
+    styleTab.CanvasPosition = Vector2.new(0, 0)
+    settingsTab.CanvasPosition = Vector2.new(0, 0)
+    getgenv()._Z2nAvatarTab.CanvasPosition = Vector2.new(0, 0)
+
+    local preset = MENU_COLORS[menuColor] or MENU_COLORS.Blue
+    local tabEntries = {
+        { "Combat", combatTabButton },
+        { "Visuals", visualsTabButton },
+        { "Style", styleTabButton },
+        { "Settings", settingsTabButton },
+        { "Avatar", getgenv()._Z2nAvatarTabButton },
+    }
+    for _, entry in ipairs(tabEntries) do
+        local key, button = entry[1], entry[2]
+        local active = key == name
+        if button then
+            button.BackgroundTransparency = 1
+            button.TextColor3 = active and preset.stroke or Color3.fromRGB(150, 164, 140)
+        end
+        local mark = tabMarks[key]
+        if mark then mark.BackgroundColor3 = active and preset.stroke or Color3.fromRGB(28, 36, 24) end
+    end
+end
+
+combatTabButton = makeTabButton("CombatTabButton", "COMBAT", 6, "Combat")
+visualsTabButton = makeTabButton("VisualsTabButton", "VISUALS", 82, "Visuals")
+styleTabButton = makeTabButton("StyleTabButton", "STYLE", 158, "Style")
+settingsTabButton = makeTabButton("SettingsTabButton", "SETTINGS", 234, "Settings")
+getgenv()._Z2nAvatarTabButton = makeTabButton("AvatarTabButton", "AVATAR", 310, "Avatar")
+
+function makeSlider(parent, name, titleText, y, initial, onChange, minValue, maxValue, formatter, step)
+    minValue = minValue or MIN_SPEED
+    maxValue = maxValue or MAX_SPEED
+    step = step or 1
+    formatter = formatter or function(value) return string.format("%.2fx", value) end
+
+    makeLabel(parent, name .. "Title", titleText, 20, y, 150, Color3.fromRGB(148, 164, 138))
+    local valueLabel = makeLabel(parent, name .. "Value", formatter(initial), 306, y, 52, Color3.fromRGB(150, 210, 100), Enum.TextXAlignment.Right)
+    valueLabel.BackgroundColor3 = Color3.fromRGB(6, 9, 6)
+    local valueStroke = Instance.new("UIStroke")
+    valueStroke.Color = (MENU_COLORS[menuColor] or MENU_COLORS.Blue).stroke
+    valueStroke.Transparency = 0.55
+    valueStroke.Thickness = 1
+    valueStroke.Parent = valueLabel
+    table.insert(menuStrokeObjects, valueStroke)
+
+    local track = Instance.new("Frame")
+    track.Name = name .. "Track"
+    track.Size = UDim2.new(0, 240, 0, 4)
+    track.Position = UDim2.new(0, 20, 0, y + 15)
+    track.BackgroundColor3 = Color3.fromRGB(24, 30, 22)
+    track.BorderSizePixel = 0
+    track.ZIndex = 3
+    track.Parent = parent
+
+    local fill = Instance.new("Frame")
+    fill.Name = "Fill"
+    fill.Size = UDim2.new(0, 0, 1, 0)
+    fill.BackgroundColor3 = (MENU_COLORS[menuColor] or MENU_COLORS.Blue).stroke
+    fill.BorderSizePixel = 0
+    fill.ZIndex = 4
+    fill.Parent = track
+    table.insert(menuBackgroundObjects, fill)
+
+    local knob = Instance.new("TextButton")
+    knob.Name = "Knob"
+    knob.Size = UDim2.new(0, 8, 0, 12)
+    knob.Position = UDim2.new(0, 0, 0.5, 0)
+    knob.AnchorPoint = Vector2.new(0.5, 0.5)
+    knob.BackgroundColor3 = Color3.fromRGB(230, 240, 216)
+    knob.BorderSizePixel = 0
+    knob.Text = ""
+    knob.ZIndex = 5
+    knob.Parent = track
+
+    local currentValue = initial
+    local function currentValueFn() return currentValue end
+
+    makeButton(parent, name .. "Minus", "-", 266, y + 10, 16, function()
+        onChange(currentValueFn() - step)
+    end, 16)
+    makeButton(parent, name .. "Plus", "+", 286, y + 10, 16, function()
+        onChange(currentValueFn() + step)
+    end, 16)
+
+    local row = {}
+    row.ValueLabel = valueLabel
+    row.Track = track
+    row.Fill = fill
+    row.Knob = knob
+
+    function row.Refresh(value)
+        currentValue = value
+        local pct = (value - minValue) / (maxValue - minValue)
+        valueLabel.Text = formatter(value)
+        fill.Size = UDim2.new(pct, 0, 1, 0)
+        knob.Position = UDim2.new(pct, 0, 0.5, 0)
+    end
+
+    local dragging = false
+    local function updateFromInput(input)
+        local width = track.AbsoluteSize.X
+        if width <= 0 then return end
+        local pct = math.clamp((input.Position.X - track.AbsolutePosition.X) / width, 0, 1)
+        onChange(minValue + pct * (maxValue - minValue))
+    end
+    local function isDragInput(input)
+        return input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch
+    end
+    local function beginDrag(input)
+        if isDragInput(input) then
+            dragging = true
+            updateFromInput(input)
+        end
+    end
+    local function moveDrag(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            updateFromInput(input)
+        end
+    end
+    local function endDrag(input)
+        if isDragInput(input) then dragging = false end
+    end
+    for _, obj in ipairs({ knob, track }) do
+        obj.InputBegan:Connect(beginDrag)
+        obj.InputChanged:Connect(moveDrag)
+        obj.InputEnded:Connect(endDrag)
+    end
+
+    row.Refresh(initial)
+    return row
+end
+
+-- Shared slider setters. Defined here so COMBAT can create its rows before the
+-- AVATAR section is built.
+getgenv()._Z2nSetHeavySpeed = function(value)
+    local validated = round(value)
+    getgenv().HeavySpeed = validated
+    local row = getgenv()._Z2nHeavySpeedRow
+    if row then row.Refresh(validated) end
+end
+getgenv()._Z2nSetSlamSpeed = function(value)
+    local validated = round(value)
+    getgenv().SlamSpeed = validated
+    local row = getgenv()._Z2nSlamSpeedRow
+    if row then row.Refresh(validated) end
+end
+getgenv()._Z2nSetGlideDistance = function(value)
+    local validated = math.clamp(math.floor(value * 10 + 0.5) / 10, 0, 2)
+    getgenv().GlideDistance = validated
+    local row = getgenv()._Z2nGlideDistanceRow
+    if row then row.Refresh(validated) end
+end
+getgenv()._Z2nSetLoopSpeed = function(value)
+    local validated = math.clamp(math.floor(value + 0.5), 0, 20)
+    getgenv().LoopSpeed = validated
+    if validated == 0 then pcall(function() getgenv()._Z2nApplyExtra("LoopSpeed", false) end) end
+    local row = getgenv()._Z2nLoopSpeedRow
+    if row then row.Refresh(validated) end
+end
+-- COMBAT / terminal rows. Everything is inside the 880px canvas.
+makeSection(combatTab, "SpeedSection", 8, 182, "01", "SPEED")
+punchRow = makeSlider(combatTab, "Punch", "PUNCH SPEED", 36, punchSpeed, setPunch,
+    MIN_SPEED, MAX_SPEED, function(value) return string.format("%.2fx", value) end, STEP)
+stompRow = makeSlider(combatTab, "Stomp", "STOMP SPEED", 66, stompSpeed, setStomp,
+    MIN_SPEED, MAX_SPEED, function(value) return string.format("%.2fx", value) end, STEP)
+getgenv()._Z2nHeavySpeedRow = makeSlider(combatTab, "HeavySpeed", "HEAVY SPEED", 96, getgenv().HeavySpeed,
+    getgenv()._Z2nSetHeavySpeed, MIN_SPEED, MAX_SPEED, function(value) return string.format("%.2fx", value) end, STEP)
+getgenv()._Z2nSlamSpeedRow = makeSlider(combatTab, "SlamSpeed", "SLAM SPEED", 126, getgenv().SlamSpeed,
+    getgenv()._Z2nSetSlamSpeed, MIN_SPEED, MAX_SPEED, function(value) return string.format("%.2fx", value) end, STEP)
+getgenv()._Z2nLoopSpeedRow = makeSlider(combatTab, "WalkSpeed", "WALK SPEED", 156, getgenv().LoopSpeed,
+    getgenv()._Z2nSetLoopSpeed, 0, 20, function(value) return string.format("%d", value) end, 1)
+
+makeSection(combatTab, "DelaySection", 194, 76, "02", "DELAYS")
+toggleButton = makeButton(combatTab, "NoWeaveDelay", "NO WEAVE DELAY: OFF", 20, 220, 170, function()
+    setNoWeaveDelay(not noWeaveDelay)
+end)
+menuButtonRecords[toggleButton] = function() return noWeaveDelay end
+stompToggleButton = makeButton(combatTab, "NoStompDelay", "NO STOMP DELAY: OFF", 20, 244, 170, function()
+    setNoStompDelay(not noStompDelay)
+end)
+menuButtonRecords[stompToggleButton] = function() return noStompDelay end
+antiWeaveToggleButton = makeButton(combatTab, "AntiWeaveStun", "ANTIWEAVE STUN: OFF", 200, 220, 160, function()
+    setAntiWeaveStun(not antiWeaveStun)
+end)
+menuButtonRecords[antiWeaveToggleButton] = function() return antiWeaveStun end
+makeButton(combatTab, "Reset", "RESET SPEEDS", 200, 242, 160, resetAll, 20)
+
+makeSection(combatTab, "AutoWeaveSection", 274, 68, "03", "AUTO WEAVE / UNBREAKABLE")
+autoWeaveToggleButton = makeButton(combatTab, "AutoWeave", "AUTO WEAVE: OFF", 20, 296, 168, function()
+    setAutoWeave(not autoWeave)
+end)
+menuButtonRecords[autoWeaveToggleButton] = function() return autoWeave end
+getgenv()._Z2nUnbreakableButton = makeButton(combatTab, "UnbreakableWeave", "UNBREAKABLE: OFF", 192, 296, 168, function()
+    setUnbreakableWeave(not unbreakableWeave)
+end)
+menuButtonRecords[getgenv()._Z2nUnbreakableButton] = function() return unbreakableWeave end
+autoWeaveSpeedRow = makeSlider(combatTab, "AutoWeaveSpeed", "AUTO WEAVE SPEED", 320, autoWeaveSpeed, setAutoWeaveSpeed,
+    AUTO_WEAVE_MIN_SPEED, AUTO_WEAVE_MAX_SPEED, function(value) return string.format("%d/s", value) end, AUTO_WEAVE_SPEED_STEP)
+
+makeSection(combatTab, "AuraSection", 350, 122, "04", "KILL AURA")
+auraToggleButton = makeButton(combatTab, "KillAura", "KILL AURA: OFF", 20, 376, 340, function()
+    setKillAura(not killAura)
+end)
+menuButtonRecords[auraToggleButton] = function() return killAura end
+auraSpeedRow = makeSlider(combatTab, "AuraSpeed", "KILL SPEED (PPS)", 398, auraSpeed, setAuraSpeed,
+    AURA_MIN_SPEED, AURA_MAX_SPEED, function(value) return string.format("%d/s", value) end, AURA_SPEED_STEP)
+auraRangeRow = makeSlider(combatTab, "AuraRange", "KILL DISTANCE", 426, auraRange, setAuraRange,
+    AURA_MIN_RANGE, AURA_MAX_RANGE, function(value) return string.format("%.1fm", value) end, AURA_RANGE_STEP)
+auraInfoLabel = makeLabel(combatTab, "AuraInfo", "", 20, 454, 340, Color3.fromRGB(150, 210, 100))
+getgenv()._RefreshAuraInfo = function()
+    local pps = auraPunchesPerSecond(auraSpeed)
+    local accepted = math.min(pps, AURA_MAX_PUNCHES_PER_SECOND)
+    getgenv()._Z2nSetTextCached(auraInfoLabel,
+        string.format("%d PPS | %d/s accepted | ~%d dmg/s", pps, accepted, accepted * 10))
+end
+getgenv()._RefreshAuraInfo()
+
+makeSection(combatTab, "HitboxSection", 476, 118, "05", "HITBOX")
+hitboxToggleButton = makeButton(combatTab, "Hitbox", "HITBOX: OFF", 20, 502, 340, function()
+    setHitboxEnabled(not hitboxEnabled)
+end)
+menuButtonRecords[hitboxToggleButton] = function() return hitboxEnabled end
+hitboxSizeRow = makeSlider(combatTab, "HitboxSize", "SIZE / REACH", 526, hitboxSize, setHitboxSize,
+    HITBOX_MIN_SIZE, HITBOX_MAX_SIZE, function(value)
+        return string.format("%.0f / %.1fm", value, hitboxReachFromSize(value))
+    end, 1)
+hitboxTransparencyRow = makeSlider(combatTab, "HitboxTransparency", "TRANSPARENCY", 552, hitboxTransparency, setHitboxTransparency,
+    HITBOX_MIN_TRANSPARENCY, HITBOX_MAX_TRANSPARENCY, function(value) return string.format("%.0f%%", value) end, HITBOX_TRANSPARENCY_STEP)
+makeLabel(combatTab, "HitboxHint", "Wider + deeper, never taller", 20, 578, 340, Color3.fromRGB(126, 142, 112))
+
+makeSection(combatTab, "MultiHitSection", 598, 88, "06", "MULTI-HIT / MANUAL")
+combatMultiPunchButton = makeButton(combatTab, "MultiPunch", "MULTI-HIT: OFF", 20, 618, 340, function()
+    setMultiPunch(not multiPunch)
+end)
+menuButtonRecords[combatMultiPunchButton] = function() return multiPunch end
+combatMultiCountRow = makeSlider(combatTab, "MultiCount", "HITS PER FIST", 642, multiCount, setMultiCount,
+    MULTI_MIN_COUNT, MULTI_MAX_COUNT, function(value)
+        if value <= 1 then return "x1 NORMAL" end
+        return string.format("x%d", value)
+    end, 1)
+makeLabel(combatTab, "MultiHitHint", "Fist connects = extra hits", 20, 670, 340, Color3.fromRGB(126, 142, 112))
+
+makeSection(combatTab, "ExtrasSection", 690, 88, "07", "SMART / CONNECT / DELAY")
+getgenv()._Z2nMakeExtraToggle(combatTab, "SmartHitbox", "SMART HITBOX", "Smartbox", 20, 710, 168)
+getgenv()._Z2nMakeExtraToggle(combatTab, "CombatAutoConnect", "AUTO CONNECT", "AutoConnect", 200, 710, 160)
+getgenv()._Z2nMakeExtraToggle(combatTab, "CombatNoAttackDelay", "NO ATTACK DELAY", "NoAttackDelay", 20, 734, 168)
+makeLabel(combatTab, "ExtrasHint", "Targeting + no cooldowns", 200, 736, 160, Color3.fromRGB(126, 142, 112))
+
+makeSection(combatTab, "CombatWeaveSection", 782, 82, "08", "WEAVE GLIDE")
+getgenv()._Z2nGlideDistanceRow = makeSlider(combatTab, "GlideDistance", "EXTRA DISTANCE", 812, getgenv().GlideDistance,
+    getgenv()._Z2nSetGlideDistance, 0, 2, function(value) return string.format("%.1f", value) end, 0.1)
+getgenv()._Z2nCombatWeaveGlideButton = makeButton(combatTab, "WeaveGlide", "WEAVE GLIDE: OFF", 20, 842, 168, function()
+    getgenv()._Z2nToggleExtra("WeaveGlide", "WEAVE GLIDE", getgenv()._Z2nCombatWeaveGlideButton)
+end)
+menuButtonRecords[getgenv()._Z2nCombatWeaveGlideButton] = function() return getgenv().WeaveGlide == true end
+getgenv()._Z2nExtraButtons.WeaveGlide = getgenv()._Z2nCombatWeaveGlideButton
+getgenv()._Z2nExtraLabels.WeaveGlide = "WEAVE GLIDE"
+makeLabel(combatTab, "WeaveGlideHint", "Small extension, normal weave", 200, 844, 160, Color3.fromRGB(126, 142, 112))
+
+-- VISUALS
+makeSection(visualsTab, "EspSection", 8, 140, "01", "PLAYER ESP")
+visualEspButton = makeButton(visualsTab, "VisualESP", "PLAYER ESP: OFF", 20, 38, 340, function()
+    setVisualESP(not visualESP)
+end)
+menuButtonRecords[visualEspButton] = function() return visualESP end
+makeLabel(visualsTab, "VisualESPHint", "Highlights players through walls", 20, 82, 340, Color3.fromRGB(132, 148, 120))
+makeLabel(visualsTab, "VisualESPHint2", "Off keeps the screen clean", 20, 106, 340, Color3.fromRGB(106, 120, 96))
+visualsTab.CanvasSize = UDim2.new(1, 0, 0, 160)
+
+-- STYLE CHANGER
+makeSection(styleTab, "StyleSection", 8, 88, "01", "STYLE CHANGER")
+styleStatusLabel = makeLabel(styleTab, "StyleStatus", "", 20, 38, 340, Color3.fromRGB(150, 210, 100))
+getgenv()._Z2nStyleLabel = styleStatusLabel
+makeButton(styleTab, "ClearStyle", "CLEAR LOCAL OVERRIDE", 20, 60, 340, clearStyleOverride)
+makeLabel(styleTab, "StyleHint", "Click = local animations + server equip attempt", 20, 86, 340, Color3.fromRGB(126, 142, 112))
+
+for i, styleName in ipairs(STYLE_NAMES) do
+    local column = (i - 1) % 2
+    local rowIndex = math.floor((i - 1) / 2)
+    local safeName = styleName:gsub("[^%w]", "")
+    local button = makeButton(styleTab, "Style" .. safeName, styleName:upper(),
+        20 + column * 168, 108 + rowIndex * 24, 164, function()
+            setStyle(styleName)
+        end)
+    menuButtonRecords[button] = function() return wantedStyle == styleName end
+end
+
+styleNoteY = 108 + math.ceil(#STYLE_NAMES / 2) * 24 + 4
+makeLabel(styleTab, "StyleNote1", #STYLE_NAMES .. " styles loaded from live game config", 20, styleNoteY, 340, Color3.fromRGB(126, 142, 112))
+makeLabel(styleTab, "StyleNote2", "Locked styles animate locally; server may reject equip", 20, styleNoteY + 16, 340, Color3.fromRGB(106, 120, 96))
+styleTab.CanvasSize = UDim2.new(1, 0, 0, styleNoteY + 40)
+
+-- SETTINGS
+makeSection(settingsTab, "SafeSection", 8, 84, "01", "SAFE MODE")
+makeButton(settingsTab, "Panic", "PANIC / SAFE MODE", 20, 36, 224, function()
+    getgenv()._Z2nPanic()
+end, 22)
+makeButton(settingsTab, "ResetAll", "RESET ALL", 252, 36, 108, function()
+    getgenv()._Z2nPanic()
+end, 22)
+makeLabel(settingsTab, "SafeHint", "One click disables combat and restores the game", 20, 64, 340, Color3.fromRGB(126, 142, 112))
+
+makeSection(settingsTab, "ColorSection", 100, 180, "02", "MENU COLOR")
+menuColorLabel = makeLabel(settingsTab, "MenuColorValue", "CURRENT: " .. menuColor:upper(), 20, 136, 340, Color3.fromRGB(150, 210, 100))
+getgenv()._MenuColorLabel = menuColorLabel
+
+MENU_COLOR_ORDER = {
+    "Blue", "Red", "Green", "Purple", "Orange", "White",
+    "Cyan", "Pink", "Yellow", "Lime", "Teal", "Gray",
+}
+for i, colorName in ipairs(MENU_COLOR_ORDER) do
+    local name = colorName
+    local column = (i - 1) % 3
+    local rowIndex = math.floor((i - 1) / 3)
+    local button = makeButton(settingsTab, "MenuColor" .. name, name:upper(), 20 + column * 112, 168 + rowIndex * 30, 104, function()
+        if getgenv().Z2nPremium and getgenv()._Z2nSetPremiumUI then
+            getgenv()._Z2nSetPremiumUI(false)
+        end
+        applyMenuColor(name)
+    end)
+    menuButtonRecords[button] = function() return menuColor == name end
+end
+
+makeSection(settingsTab, "ConfigSection", 288, 132, "03", "SAVED SETUP")
+makeButton(settingsTab, "ConfigSave", "SAVE CURRENT", 20, 318, 104, function()
+    getgenv()._Z2nSaveConfig()
+end)
+makeButton(settingsTab, "ConfigLoad", "LOAD SAVED", 132, 318, 104, function()
+    getgenv()._Z2nLoadSavedConfig(false)
+end)
+makeButton(settingsTab, "ConfigClear", "CLEAR SAVE", 244, 318, 116, function()
+    getgenv()._Z2nClearSavedConfig()
+end)
+getgenv()._Z2nConfigStatus = makeLabel(settingsTab, "ConfigStatus",
+    getgenv()._Z2nSavedConfig and "SAVED: READY" or "SAVED: NONE",
+    20, 348, 340, Color3.fromRGB(126, 142, 112))
+makeLabel(settingsTab, "ConfigHint", "Auto-loads on the next execution", 20, 374, 340,
+    Color3.fromRGB(106, 120, 96))
+
+makeSection(settingsTab, "UnloadSection", 440, 104, "04", "UNLOAD")
+makeButton(settingsTab, "UnloadMenu", "UNLOAD MENU", 20, 468, 340, function()
+    if unloadMenu then unloadMenu() end
+end)
+makeLabel(settingsTab, "Footer", "Z2n / [CREWS] FIGHT IN A SCHOOL", 20, 504, 340, Color3.fromRGB(92, 104, 84))
+settingsTab.CanvasSize = UDim2.new(1, 0, 0, 540)
+
+---------------------------------------------------------------------
+-- PREMIUM UI SKIN
+---------------------------------------------------------------------
+getgenv()._Z2nPremiumDecor = {}
+
+getgenv()._Z2nApplyPremiumDecor = function(enabled)
+    if not gui then return end
+    for _, obj in ipairs(gui:GetDescendants()) do
+        if obj:IsA("GuiObject") then
+            local corner = obj:FindFirstChild("Z2nPremiumCorner")
+            if enabled then
+                if not corner then
+                    corner = Instance.new("UICorner")
+                    corner.Name = "Z2nPremiumCorner"
+                    corner.Parent = obj
+                    table.insert(getgenv()._Z2nPremiumDecor, corner)
+                end
+                local radius = obj:IsA("TextButton") and 4 or 6
+                if obj.Name == "StatusDot" or obj.Name == "Mark" or obj.Name == "Tick"
+                    or obj.Name == "Rule" or obj.Name == "HeaderRule"
+                    or obj.Name == "TabBarRule" then
+                    radius = 0
+                end
+                corner.CornerRadius = UDim.new(0, radius)
+            elseif corner then
+                corner.CornerRadius = UDim.new(0, 0)
+            end
+
+            if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
+                pcall(function()
+                    if enabled then
+                        obj.Font = obj.Name == "Title"
+                            and Enum.Font.GothamSemibold or Enum.Font.Gotham
+                    else
+                        obj.Font = Enum.Font.Code
+                    end
+                end)
+            end
+        end
+    end
+end
+
+getgenv()._Z2nSetPremiumUI = function(value)
+    value = value == true
+    local wasPremium = getgenv().Z2nPremium == true
+    getgenv().Z2nPremium = value
+
+    if value then
+        if not wasPremium then getgenv()._Z2nPrePremiumColor = menuColor end
+        applyMenuColor("Premium")
+        panel.Size = UDim2.new(0, 396, 0, 616)
+        shadow.Size = UDim2.new(0, 396, 0, 616)
+        panelStroke.Thickness = 2
+        headerRule.Size = UDim2.new(1, 0, 0, 3)
+        getgenv()._Z2nPremiumBadge.Visible = true
+
+        pcall(function()
+            if getgenv()._Z2nPremiumGradient then
+                getgenv()._Z2nPremiumGradient:Destroy()
+            end
+            getgenv()._Z2nPremiumGradient = Instance.new("UIGradient")
+            getgenv()._Z2nPremiumGradient.Color = ColorSequence.new({
+                ColorSequenceKeypoint.new(0, Color3.fromRGB(19, 18, 22)),
+                ColorSequenceKeypoint.new(1, Color3.fromRGB(10, 10, 13)),
+            })
+            getgenv()._Z2nPremiumGradient.Parent = header
+        end)
+    else
+        local restore = getgenv()._Z2nPrePremiumColor or "Lime"
+        if restore == "Premium" or not MENU_COLORS[restore] then restore = "Lime" end
+        applyMenuColor(restore)
+        panel.Size = UDim2.new(0, 380, 0, 600)
+        shadow.Size = UDim2.new(0, 380, 0, 600)
+        panelStroke.Thickness = 1
+        headerRule.Size = UDim2.new(1, 0, 0, 2)
+        getgenv()._Z2nPremiumBadge.Visible = false
+        pcall(function()
+            if getgenv()._Z2nPremiumGradient then
+                getgenv()._Z2nPremiumGradient:Destroy()
+                getgenv()._Z2nPremiumGradient = nil
+            end
+        end)
+    end
+
+    getgenv()._Z2nApplyPremiumDecor(value)
+
+    pcall(function() if refreshButtonStates then refreshButtonStates() end end)
+    return value
+end
+
+-- AVATAR
+makeSection(getgenv()._Z2nAvatarTab, "AvatarSection", 8, 104, "01", "AVATAR")
+getgenv()._Z2nMakeExtraToggle(getgenv()._Z2nAvatarTab, "Headless", "HEADLESS", "Headless", 20, 36, 168)
+getgenv()._Z2nMakeExtraToggle(getgenv()._Z2nAvatarTab, "RemoveHeadAccessories", "REMOVE HEAD ACCESSORIES", "RemoveHeadAccessories", 20, 60, 240)
+makeLabel(getgenv()._Z2nAvatarTab, "AvatarHint", "Local visual only; restored on unload", 20, 88, 340, Color3.fromRGB(126, 142, 112))
+
+getgenv()._Z2nApplyKeybindString(getgenv()._Z2nKeybindString)
+getgenv()._Z2nKeybindConnection = game:GetService("UserInputService").InputBegan:Connect(function(input, processed)
+    if processed or input.UserInputState ~= Enum.UserInputState.Begin then return end
+    if input.KeyCode == Enum.KeyCode.Unknown then return end
+    if game:GetService("UserInputService"):GetFocusedTextBox() then return end
+    for action, code in pairs(getgenv()._Z2nKeybinds or {}) do
+        if input.KeyCode == code then
+            local actionFn = getgenv()._Z2nKeybindActions[action]
+            if actionFn then pcall(actionFn) end
+        end
+    end
+end)
+table.insert(getgenv()._SpeedConnections, getgenv()._Z2nKeybindConnection)
+
+-- Re-executing the script restores the last SAVE CURRENT setup automatically.
+pcall(function() getgenv()._Z2nLoadSavedConfig(true) end)
+
+refreshButtonStates()
+
+unloadMenu = function()
+    getgenv()._Z2nUnloaded = true
+
+    for _, conn in ipairs(getgenv()._SpeedConnections or {}) do
+        pcall(function() conn:Disconnect() end)
+    end
+    getgenv()._SpeedConnections = {}
+    pcall(function() connection:Disconnect() end)
+    pcall(function()
+        if getgenv()._SpeedPanel and getgenv()._SpeedPanel.Connection then
+            getgenv()._SpeedPanel.Connection:Disconnect()
+        end
+    end)
+
+    -- Give the saved class control again before restoring class speeds.
+    pcall(clearStyleOverride)
+
+    pcall(function()
+        if getgenv()._OriginalWeavePlay then Weave.Play = getgenv()._OriginalWeavePlay end
+        if getgenv()._OriginalWeaveSet then Weave.Set = getgenv()._OriginalWeaveSet end
+        if getgenv()._OriginalStomp then Attacks.Stomp = getgenv()._OriginalStomp end
+        if getgenv()._OriginalM1 then Attacks.M1 = getgenv()._OriginalM1 end
+        if getgenv()._OriginalHitWindowStart then HitWindow.Start = getgenv()._OriginalHitWindowStart end
+        if getgenv()._OriginalHitWindowStop then HitWindow.Stop = getgenv()._OriginalHitWindowStop end
+        if getgenv()._OriginalHitWindowWire then HitWindow.Wire = getgenv()._OriginalHitWindowWire end
+        if getgenv()._OriginalCombatSwingFire then CombatService.Swing.Fire = getgenv()._OriginalCombatSwingFire end
+        for name, fn in pairs(getgenv()._Z2nOriginalExtraAttacks or {}) do
+            Attacks[name] = fn
+        end
+        if getgenv()._OriginalHitboxesStart then Hitboxes.Start = getgenv()._OriginalHitboxesStart end
+        if getgenv()._OriginalFistsUp then CharacterController.FistsUp = getgenv()._OriginalFistsUp end
+        if getgenv()._Z2nOriginalStateFire and stateSignal then
+            stateSignal.Fire = getgenv()._Z2nOriginalStateFire
+        end
+    end)
+    AttackState.Active.ReequipFists = true
+
+    restoreWeaveCooldowns()
+    Attacks.Cooldowns.Stomp = ORIGINAL_STOMP_COOLDOWN
+    CombatConfig.Cooldowns.Stomp = ORIGINAL_STOMP_COOLDOWN
+
+    for name, cfg in pairs(Classes) do
+        if type(cfg) == "table" and type(cfg.Speed) == "number" and ORIGINAL_CLASS_SPEEDS[name] then
+            cfg.Speed = ORIGINAL_CLASS_SPEEDS[name]
+        end
+    end
+
+    pcall(function()
+        local active = AttackState.Active
+        local m1 = active.CurrentM1
+        if m1 and m1.IsPlaying then m1:AdjustSpeed(1) end
+        local stompTrack = active.CurrentAction
+        if active.CurrentKind == "Stomp" and stompTrack and stompTrack.IsPlaying then
+            stompTrack:AdjustSpeed(1)
+        end
+        AttackState.Cancel()
+        HitWindow.Stop()
+    end)
+
+    clearVisualESP()
+    clearHitboxes()
+    clearAutoWeaveWatch()
+    pcall(function() getgenv()._Z2nRestoreExtras() end)
+
+    pcall(function()
+        local character = CharacterController.Character
+        if character then
+            -- The game owns the Fighting attribute now; only move its tool back.
+            local fight = character:FindFirstChild("Fight")
+            if fight then fight.Parent = Players.LocalPlayer.Backpack end
+        end
+    end)
+    pcall(function() if gui then gui:Destroy() end end)
+    pcall(function() if getgenv()._AuraFightTool then getgenv()._AuraFightTool:Destroy() end end)
+
+    auraLastSwing = 0
+    auraLastFinisher = 0
+    getgenv()._Z2nNextSmartboxAt = 0
+    table.clear(antiWeaveRetries)
+    nextAntiWeaveSwing = 0
+    nextAutoWeaveAt = 0
+    getgenv()._Z2nNextWeaveRearmAt = 0
+    multiClickToken = 0
+    multiLastFiredToken = 0
+    getgenv()._Z2nStompToken = 0
+    activeManualAttack = nil
+    activeManualToken = nil
+    getgenv()._NoWeaveHookActive = false
+    getgenv()._Z2nHookGeneration = (getgenv()._Z2nHookGeneration or 0) + 1
+    getgenv()._AuraFistsOverride = false
+    getgenv()._AuraFistsDown = nil
+    getgenv()._AuraArmedAt = nil
+    getgenv()._SpeedPanel = nil
+    getgenv()._SpeedStatusDot = nil
+    getgenv()._Z2nRestoreHitboxes = nil
+    getgenv()._RefreshAuraInfo = nil
+    getgenv()._MenuColorLabel = nil
+    getgenv()._Z2nStyleLabel = nil
+    getgenv()._Z2nAccentColor = nil
+    getgenv()._Z2nOriginalStateFire = nil
+    getgenv()._Z2nAntiStats = nil
+    getgenv()._Z2nAutoWeaveConnections = nil
+    getgenv()._Z2nAutoWeaveConnection = nil
+    getgenv()._Z2nDestroyAutoWeaveVisual = nil
+    getgenv()._Z2nClearForeignWeaveHighlights = nil
+    getgenv()._Z2nEnsureAutoWeaveVisual = nil
+    getgenv()._Z2nAutoWeaveVisualPlay = false
+    getgenv()._Z2nAutoWeaveStats = nil
+    getgenv()._Z2nAutoWeaveThreatAt = nil
+    getgenv()._Z2nNextWeaveRearmAt = nil
+    getgenv()._Z2nAutoWeaveFistsUp = nil
+    getgenv()._Z2nFireWeaveVisual = nil
+    getgenv()._Z2nUnbreakableButton = nil
+    getgenv()._Z2nApplyAutoWeaveCooldowns = nil
+    getgenv().ApplyZ2nColor = nil
+    getgenv().SetMultiPunch = nil
+    getgenv().GetMultiPunch = nil
+    getgenv().SetMultiCount = nil
+    getgenv().GetMultiCount = nil
+    getgenv()._Z2nStompToken = nil
+    getgenv()._Z2nStompRecoveryToken = nil
+    getgenv()._Z2nManualWindowExpires = nil
+    getgenv()._OriginalHitWindowStart = nil
+    getgenv()._OriginalHitWindowStop = nil
+    getgenv()._OriginalHitWindowWire = nil
+    getgenv()._OriginalHitboxesStart = nil
+    getgenv()._OriginalCombatSwingFire = nil
+    getgenv()._Z2nRestoreStompCooldown = nil
+    getgenv()._Z2nApplyStompSpeedNow = nil
+    getgenv().UnloadZ2n = nil
+
+    for _, key in ipairs({
+        "PunchSpeed", "StompSpeed", "NoWeaveDelay", "NoStompDelay", "AntiWeaveStun", "AutoWeave",
+        "UnbreakableWeave", "AutoWeaveSpeed",
+        "KillAura", "MultiPunch", "MultiCount",
+        "AuraSpeed", "AuraRange", "HitboxEnabled",
+        "HitboxSize", "HitboxTransparency", "HitboxReach", "VisualESP", "MenuColor",
+        "Z2nStyle", "Z2nStyleOverrideActive", "SetZ2nStyle", "GetZ2nStyle",
+        "GetZ2nSavedStyle", "ClearZ2nStyleOverride",
+        "SetPunchSpeed", "GetPunchSpeed", "SetStompSpeed", "GetStompSpeed",
+        "SetNoWeaveDelay", "GetNoWeaveDelay", "SetNoStompDelay", "GetNoStompDelay",
+        "SetAntiWeaveStun", "GetAntiWeaveStun", "SetAutoWeave", "GetAutoWeave",
+        "SetUnbreakableWeave", "GetUnbreakableWeave",
+        "SetAutoWeaveSpeed", "GetAutoWeaveSpeed", "GetAutoWeaveStats",
+        "SetKillAura", "GetKillAura", "SetAuraSpeed", "GetAuraSpeed",
+        "SetAuraRange", "GetAuraRange", "SetVisualESP", "GetVisualESP",
+        "SetHitboxEnabled", "GetHitboxEnabled", "SetHitboxSize", "GetHitboxSize",
+        "SetHitboxTransparency", "GetHitboxTransparency", "ResetSpeedPanel",
+    }) do
+        getgenv()[key] = nil
+    end
+
+    for _, key in ipairs({
+        "Smartbox", "AutoConnect", "NoAttackDelay",
+        "FISNoAttackDelay", "SetFISNoAttackDelay", "StopFISNoAttackDelay", "_FISNoDelayStop",
+        "HeavySpeed", "SlamSpeed", "WeaveGlide", "GlideDistance", "LoopSpeed",
+        "Headless", "RemoveHeadAccessories",
+        "_Z2nAvatarTab", "_Z2nAvatarTabButton",
+        "_Z2nExtraButtons", "_Z2nExtraLabels", "_Z2nMakeExtraToggle",
+        "_Z2nApplyExtra", "_Z2nSetExtra", "_Z2nToggleExtra", "_Z2nRefreshExtraButtons",
+        "_Z2nSetHeavySpeed", "_Z2nSetSlamSpeed", "_Z2nSetGlideDistance", "_Z2nSetLoopSpeed",
+        "_Z2nHeavySpeedRow", "_Z2nSlamSpeedRow", "_Z2nGlideDistanceRow", "_Z2nLoopSpeedRow",
+        "_Z2nBuildEdges", "_Z2nClearExtraBoxes", "_Z2nMaintainExtraBoxes", "_Z2nExtraBoxCache",
+        "_Z2nEnsureFightEquipped", "_Z2nFireAutoConnect", "_Z2nApplyLoopSpeed",
+        "_Z2nExtendedWeaveTarget", "_Z2nApplyGlideMover", "_Z2nCombatWeaveGlideButton",
+        "_Z2nApplyExtraAnimationSpeeds", "_Z2nAutoConnectAt",
+        "_Z2nAttackCooldownKeys", "_Z2nNoAttackTables", "_Z2nBuildNoAttackTables",
+        "_Z2nZeroNoAttackCooldowns", "_Z2nRestoreNoAttackCooldowns",
+        "_Z2nOriginalExtraAttacks",
+        "_Z2nHeadlessSnapshot", "_Z2nAccessorySnapshot", "_Z2nRestoreExtras",
+        "_Z2nRail", "_Z2nStatusText",
+        "_Z2nPanic", "PanicZ2n", "_Z2nBool",
+        "_Z2nTextCache", "_Z2nSetTextCached", "_Z2nNextSmartboxAt",
+        "_Z2nExportConfig", "_Z2nImportConfig", "_Z2nConfigOrder", "_Z2nConfigSetters",
+        "_Z2nSaveConfig", "_Z2nLoadSavedConfig", "_Z2nClearSavedConfig",
+        "_Z2nDefaultKeybinds", "_Z2nKeybindString", "_Z2nKeybinds",
+        "_Z2nKeybindActions", "_Z2nApplyKeybindString", "_Z2nKeybindConnection",
+        "_Z2nToggleSectionCollapse", "_Z2nVersionLabel",
+        "_Z2nConfigBox", "_Z2nKeybindBox", "_Z2nConfigStatus", "_Z2nKeybindStatus",
+        "Z2nPremium", "_Z2nSetPremiumUI", "_Z2nApplyPremiumDecor",
+        "_Z2nPremiumBadge", "_Z2nPremiumDecor", "_Z2nPrePremiumColor",
+        "_Z2nPremiumGradient", "_Z2nPremiumButton",
+        "_Z2nChangelogFrame", "_Z2nChangelogStroke", "_Z2nChangelogText",
+    }) do
+        getgenv()[key] = nil
+    end
+
+    print("[Z2n] Unloaded. Game restored.")
+end
+getgenv().UnloadZ2n = unloadMenu
+
+getgenv()._SpeedPanel = { Gui = gui, Connection = connection }
+
+setPunch(punchSpeed)
+setStomp(stompSpeed)
+setNoWeaveDelay(noWeaveDelay)
+setNoStompDelay(noStompDelay)
+setAntiWeaveStun(antiWeaveStun)
+setAutoWeave(autoWeave)
+setUnbreakableWeave(unbreakableWeave)
+setAutoWeaveSpeed(autoWeaveSpeed)
+setKillAura(killAura)
+setMultiPunch(multiPunch)
+setMultiCount(multiCount)
+setAuraSpeed(auraSpeed)
+setAuraRange(auraRange)
+setVisualESP(visualESP)
+setHitboxEnabled(hitboxEnabled)
+setHitboxSize(hitboxSize)
+setHitboxTransparency(hitboxTransparency)
+updateStyleStatus()
+applyMenuColor(menuColor)
+showTab("Combat")
+
+-- Intro on open: dark cover fades while the panel slides into place.
+do
+    local cover = Instance.new("Frame")
+    cover.Name = "IntroCover"
+    cover.Size = UDim2.new(1, 0, 1, 0)
+    cover.BackgroundColor3 = Color3.fromRGB(7, 10, 7)
+    cover.BorderSizePixel = 0
+    cover.ZIndex = 50
+    cover.Parent = panel
+
+    local finalPos = UDim2.new(0, 18, 0, 36)
+    panel.Position = UDim2.new(0, 18, 0, 58)
+    shadow.Position = UDim2.new(0, 26, 0, 68)
+
+    local slideInfo = TweenInfo.new(0.38, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    local fadeInfo = TweenInfo.new(0.28, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    local slide = TweenService:Create(panel, slideInfo, { Position = finalPos })
+    local shadowSlide = TweenService:Create(shadow, slideInfo, { Position = UDim2.new(0, 26, 0, 46) })
+    local fade = TweenService:Create(cover, fadeInfo, { BackgroundTransparency = 1 })
+    slide:Play()
+    shadowSlide:Play()
+    fade:Play()
+    slide.Completed:Connect(function()
+        pcall(function() cover:Destroy() end)
+    end)
+end
+
+print("[Z2n] Ready. Punch:", punchSpeed, "Stomp:", stompSpeed, "NoWeaveDelay:", noWeaveDelay, "NoStompDelay:", noStompDelay, "AntiWeaveStun:", antiWeaveStun, "AutoWeave:", autoWeave, "UnbreakableWeave:", unbreakableWeave, "AutoWeaveSpeed:", autoWeaveSpeed, "KillAura:", killAura, "MultiPunch:", multiPunch, "MultiCount:", multiCount, "VisualESP:", visualESP)
